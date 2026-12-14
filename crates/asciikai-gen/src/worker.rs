@@ -57,6 +57,7 @@ pub struct GenerationManager {
     total_succeeded: usize,
     total_failed: usize,
     total_cache_hits: usize,
+    last_error: Option<String>,
 }
 
 impl GenerationManager {
@@ -79,7 +80,16 @@ impl GenerationManager {
             total_succeeded: 0,
             total_failed: 0,
             total_cache_hits: 0,
+            last_error: None,
         }
+    }
+
+    /// テーマ切替時などに生成クライアントを差し替え、インメモリ立ち絵キャッシュをクリアする。
+    pub fn replace_client(&mut self, client: Arc<dyn AsyncTachieClient>) {
+        self.client = client;
+        self.states.clear();
+        self.in_flight.clear();
+        self.last_error = None;
     }
 
     /// Redis / Store から取得した既存 `tachie_png` をデコードしてキャッシュへ登録する（API 呼び出しゼロ）。
@@ -154,6 +164,7 @@ impl GenerationManager {
             match done.outcome {
                 Ok((png_bytes, sprite)) => {
                     self.total_succeeded += 1;
+                    self.last_error = None;
                     info!(
                         person_id = done.person_id.as_str(),
                         bytes = png_bytes.len(),
@@ -170,13 +181,14 @@ impl GenerationManager {
                 }
                 Err(err) => {
                     self.total_failed += 1;
+                    let msg = err.to_string();
+                    self.last_error = Some(msg.clone());
                     warn!(
                         person_id = done.person_id.as_str(),
-                        error = %err,
-                        "tachie generation failed; keeping placeholder"
+                        error = %msg,
+                        "tachie generation failed; keeping live preview"
                     );
-                    self.states
-                        .insert(done.person_id, TachieState::Failed(err.to_string()));
+                    self.states.insert(done.person_id, TachieState::Failed(msg));
                 }
             }
         }
@@ -201,6 +213,11 @@ impl GenerationManager {
         self.in_flight.len()
     }
 
+    /// 指定個体が現在 Nano Banana 3 で生成中かどうかを返す。
+    pub fn is_generating(&self, person_id: &PersonId) -> bool {
+        self.in_flight.contains(person_id)
+    }
+
     /// 累計 API 投入数を返す。
     pub const fn total_submitted(&self) -> usize {
         self.total_submitted
@@ -219,6 +236,11 @@ impl GenerationManager {
     /// キャッシュヒット（API スキップ）数を返す。
     pub const fn total_cache_hits(&self) -> usize {
         self.total_cache_hits
+    }
+
+    /// 直近の生成失敗メッセージを参照する。
+    pub fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
     }
 }
 

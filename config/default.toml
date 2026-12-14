@@ -62,15 +62,15 @@ include_body_crop = false
 [render]
 grid_width = 160
 grid_height = 60
-# 暗→明 の ASCII 文字ランプ
-ascii_ramp = " .:-=+*#%@"
+# 暗→明 の ASCII 文字ランプ（透過背景はアルファ値で抜くため、不透明暗部が消えない '.' 開始）
+ascii_ramp = ".:-=+*#%@"
 alpha_threshold = 32
 color_mode = "rgb"
 
 # イベントタイトル回避用の矩形マスク（グリッド座標）
-# 例: 上部中央にタイトルを表示する場合
-[[render.title_masks]]
-x = 45
-y = 2
-width = 70
-height = 6
+# 画面上にタイトルロゴを重ねる展示時にコメントを外して設定してください
+# [[render.title_masks]]
+# x = 45
+# y = 2
+# width = 70
+# height = 6

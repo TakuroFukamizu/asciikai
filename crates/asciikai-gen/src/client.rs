@@ -1,6 +1,6 @@
 //! Nano Banana 3（Gemini API）直接 HTTP 呼び出しクライアントと透過 PNG 検証。
 //!
-//! ComfyUI は使用せず（ADR-0002）、`reqwest` で Gemini API を直接呼び出す。
+//! ComfyUI は使用せず（ADR-0002）、`reqwest` で Gemini API (`v1beta/models/{model}:generateContent`) を直接呼び出す。
 
 use std::future::Future;
 use std::io::Cursor;
@@ -8,18 +8,17 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use asciikai_core::traits::{GeneratedTachie, GenerationInput};
-use asciikai_core::{CoreError, GenerationConfig, Result, RgbaImage};
+use asciikai_core::{CoreError, GenerationConfig, Result, RgbaImage, ThinkingLevel};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use image::ImageFormat;
 use serde_json::{Value, json};
-use tracing::warn;
+use tracing::{error, warn};
 
 use crate::{NanoBananaRequest, has_png_signature};
 
-/// Gemini Interactions API デフォルトエンドポイント。
-pub const DEFAULT_GEMINI_API_BASE_URL: &str =
-    "https://generativelanguage.googleapis.com/v1beta/interactions";
+/// Gemini API v1beta ベース URL。
+pub const DEFAULT_GEMINI_API_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
 
 /// 透過 PNG バイト列のヘッダ・画像妥当性を検証し、`RgbaImage` へデコードする。
 pub fn decode_and_validate_png(png_bytes: &[u8]) -> Result<RgbaImage> {
@@ -48,17 +47,17 @@ pub trait AsyncTachieClient: Send + Sync {
 pub struct NanoBananaClient {
     http: reqwest::Client,
     api_key: String,
-    endpoint_url: String,
+    base_url: String,
     config: GenerationConfig,
     max_retries: u32,
 }
 
 impl NanoBananaClient {
-    /// API キー・設定・エンドポイント URL（任意）からクライアントを作成する。
+    /// API キー・設定・ベース URL（任意）からクライアントを作成する。
     pub fn new(
         api_key: impl Into<String>,
         config: GenerationConfig,
-        endpoint_url: Option<String>,
+        base_url: Option<String>,
     ) -> Result<Self> {
         let api_key = api_key.into();
         if api_key.trim().is_empty() {
@@ -74,7 +73,7 @@ impl NanoBananaClient {
         Ok(Self {
             http,
             api_key,
-            endpoint_url: endpoint_url
+            base_url: base_url
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| DEFAULT_GEMINI_API_BASE_URL.to_string()),
             config,
@@ -91,44 +90,74 @@ impl NanoBananaClient {
         Self::new(api_key, config, base_url)
     }
 
-    /// 設計書 5.2 に準拠した Nano Banana 3 向け JSON リクエストボディを構築する。
+    /// 呼び出し先の `generateContent` 完全エンドポイント URL を組み立てる。
+    pub fn endpoint_url(&self) -> String {
+        let trimmed = self.base_url.trim_end_matches('/');
+        if trimmed.ends_with(":generateContent") {
+            trimmed.to_string()
+        } else {
+            let model = self.config.model.trim_start_matches("models/");
+            format!("{trimmed}/models/{model}:generateContent")
+        }
+    }
+
+    /// Gemini API v1beta (`generateContent`) 準拠の Nano Banana 3 リクエスト JSON を構築する。
     pub fn build_request_json(req: &NanoBananaRequest) -> Value {
-        let mut inputs = vec![
+        let mut parts = vec![
             json!({
-                "type": "text",
                 "text": req.prompt,
             }),
             json!({
-                "type": "image",
-                "data": BASE64_STANDARD.encode(&req.face_crop_jpeg),
-                "mime_type": "image/jpeg",
+                "inlineData": {
+                    "mimeType": "image/jpeg",
+                    "data": BASE64_STANDARD.encode(&req.face_crop_jpeg),
+                }
             }),
         ];
 
         if let Some(body) = &req.body_crop_jpeg
             && !body.is_empty()
         {
-            inputs.push(json!({
-                "type": "image",
-                "data": BASE64_STANDARD.encode(body),
-                "mime_type": "image/jpeg",
+            parts.push(json!({
+                "inlineData": {
+                    "mimeType": "image/jpeg",
+                    "data": BASE64_STANDARD.encode(body),
+                }
             }));
         }
 
+        let thinking_level = match req.thinking_level {
+            ThinkingLevel::Minimal => "MINIMAL",
+            ThinkingLevel::Medium => "MEDIUM",
+            ThinkingLevel::High => "HIGH",
+        };
+
+        let mut image_config = json!({
+            "aspectRatio": "3:4",
+            "imageSize": req.image_size,
+        });
+        if req.transparent_background {
+            image_config["background"] = json!("TRANSPARENT");
+        }
+
         json!({
-            "model": req.model,
-            "input": inputs,
-            "thinking_level": req.thinking_level.as_str(),
-            "response_format": {
-                "type": "image",
-                "background": if req.transparent_background { "transparent" } else { "opaque" },
-                "mime_type": "image/png",
-                "image_size": req.image_size,
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": parts,
+                }
+            ],
+            "generationConfig": {
+                "responseModalities": ["IMAGE"],
+                "thinkingConfig": {
+                    "thinkingLevel": thinking_level,
+                },
+                "imageConfig": image_config,
             }
         })
     }
 
-    /// API レスポンス（直接 PNG バイナリ、または Interactions / generateContent JSON）から透過 PNG を抽出する。
+    /// API レスポンス（直接 PNG バイナリ、または `generateContent` / Interactions JSON）から透過 PNG を抽出する。
     pub fn parse_response_bytes(content_type: Option<&str>, body: &[u8]) -> Result<Vec<u8>> {
         if has_png_signature(body)
             || content_type.is_some_and(|ct| ct.to_ascii_lowercase().starts_with("image/png"))
@@ -144,26 +173,45 @@ impl NanoBananaClient {
         let b64 = extract_base64_image(&json).ok_or_else(|| {
             CoreError::Generation("no image data found in Nano Banana 3 response JSON".to_string())
         })?;
-        let png_bytes = BASE64_STANDARD
+        let raw_bytes = BASE64_STANDARD
             .decode(b64.trim())
             .map_err(|e| CoreError::Generation(format!("invalid base64 image payload: {e}")))?;
-        let _ = decode_and_validate_png(&png_bytes)?;
-        Ok(png_bytes)
+
+        if has_png_signature(&raw_bytes) {
+            let _ = decode_and_validate_png(&raw_bytes)?;
+            return Ok(raw_bytes);
+        }
+
+        // 万一 JPEG 等で返った場合も RGBA PNG へ正規化して下流パイプラインを維持する
+        let dyn_img = image::load_from_memory(&raw_bytes).map_err(|e| {
+            CoreError::Generation(format!("failed to decode generated image bytes: {e}"))
+        })?;
+        let mut png_out = Cursor::new(Vec::new());
+        dyn_img
+            .to_rgba8()
+            .write_to(&mut png_out, ImageFormat::Png)
+            .map_err(|e| CoreError::Generation(format!("failed to normalize image to PNG: {e}")))?;
+        Ok(png_out.into_inner())
     }
 
-    fn is_retryable_status(status: reqwest::StatusCode) -> bool {
+    fn is_retryable_status(status: reqwest::StatusCode, body_preview: &str) -> bool {
+        // Free Tier の quota limit: 0 はリトライしても回復しないため即座に失敗させる
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS && body_preview.contains("limit: 0") {
+            return false;
+        }
         status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
     }
 
     async fn send_with_retry(&self, input: &GenerationInput) -> Result<GeneratedTachie> {
         let req = NanoBananaRequest::from_input(&self.config, input)?;
         let payload = Self::build_request_json(&req);
+        let url = self.endpoint_url();
 
         let mut last_err = String::new();
         for attempt in 0..self.max_retries {
             let response = self
                 .http
-                .post(&self.endpoint_url)
+                .post(&url)
                 .header("x-goog-api-key", &self.api_key)
                 .json(&payload)
                 .send()
@@ -190,11 +238,18 @@ impl NanoBananaClient {
                         });
                     }
 
-                    last_err = format!(
-                        "Gemini API HTTP {status}: {}",
-                        String::from_utf8_lossy(&bytes[..bytes.len().min(240)])
-                    );
-                    if !Self::is_retryable_status(status) {
+                    let preview = String::from_utf8_lossy(&bytes[..bytes.len().min(400)]);
+                    if status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                        && preview.contains("limit: 0")
+                    {
+                        error!(
+                            model = %self.config.model,
+                            "Gemini API quota limit is 0 (Free Tier). Enable billing on your Google AI Studio project for image generation."
+                        );
+                    }
+
+                    last_err = format!("Gemini API HTTP {status}: {preview}");
+                    if !Self::is_retryable_status(status, &preview) {
                         return Err(CoreError::Generation(last_err));
                     }
                     warn!(
@@ -230,15 +285,7 @@ impl AsyncTachieClient for NanoBananaClient {
 
 /// JSON レスポンス内の各スキーマ形式から Base64 画像文字列を探索する。
 fn extract_base64_image(val: &Value) -> Option<&str> {
-    // 1. Interactions API: { "outputs": [ { "type": "image", "data": "..." } ] }
-    if let Some(outputs) = val.get("outputs").and_then(Value::as_array) {
-        for item in outputs {
-            if let Some(data) = item.get("data").and_then(Value::as_str) {
-                return Some(data);
-            }
-        }
-    }
-    // 2. generateContent API: { "candidates": [ { "content": { "parts": [ { "inlineData": { "data": "..." } } ] } } ] }
+    // 1. generateContent API: { "candidates": [ { "content": { "parts": [ { "inlineData": { "data": "..." } } ] } } ] }
     if let Some(candidates) = val.get("candidates").and_then(Value::as_array) {
         for cand in candidates {
             if let Some(parts) = cand.pointer("/content/parts").and_then(Value::as_array) {
@@ -253,13 +300,19 @@ fn extract_base64_image(val: &Value) -> Option<&str> {
             }
         }
     }
+    // 2. Interactions API: { "outputs": [ { "type": "image", "data": "..." } ] }
+    if let Some(outputs) = val.get("outputs").and_then(Value::as_array) {
+        for item in outputs {
+            if let Some(data) = item.get("data").and_then(Value::as_str) {
+                return Some(data);
+            }
+        }
+    }
     // 3. フラット形式: { "data": "..." }
     val.get("data").and_then(Value::as_str)
 }
 
-/// API キー未設定環境・オフラインデモ・テスト用の透過 PNG 立ち絵合成クライアント。
-///
-/// 有効な透過背景 PNG（周囲アルファ=0、中央にキャラクター立ち絵シルエット＋顔・衣装配色）を生成する。
+/// API キー未設定環境・オフラインテスト用の透過 PNG 立ち絵合成クライアント。
 #[derive(Debug, Clone)]
 pub struct SyntheticTachieClient {
     config: GenerationConfig,
@@ -267,7 +320,7 @@ pub struct SyntheticTachieClient {
 }
 
 impl SyntheticTachieClient {
-    /// 設定と任意遅延（非同期プレースホルダー遷移の検証用）で初期化する。
+    /// 設定と任意遅延（非同期遷移の検証用）で初期化する。
     pub fn new(config: GenerationConfig, simulated_delay: Duration) -> Self {
         Self {
             config,
@@ -281,7 +334,6 @@ impl SyntheticTachieClient {
         let h = 128_u32;
         let mut rgba = image::RgbaImage::from_pixel(w, h, image::Rgba([0, 0, 0, 0]));
 
-        // 個体 ID ＋ テーマから安定したアクセントカラーを導出
         let hash = person_id
             .bytes()
             .chain(theme_key.bytes())
@@ -292,7 +344,6 @@ impl SyntheticTachieClient {
         let outfit_g = 90 + (((hash >> 8) & 0xFF) as u8 / 2);
         let outfit_b = 110 + (((hash >> 16) & 0xFF) as u8 / 2);
 
-        // デフォルメ頭部（楕円）
         let cx = 32.0_f32;
         let head_cy = 26.0_f32;
         for y in 6..46_u32 {
@@ -300,7 +351,6 @@ impl SyntheticTachieClient {
                 let dx = (x as f32 - cx) / 17.0;
                 let dy = (y as f32 - head_cy) / 18.0;
                 if dx * dx + dy * dy <= 1.0 {
-                    // 肌色＋簡易陰影
                     let shade = (1.0 - (dx * dx + dy * dy) * 0.25).clamp(0.7, 1.0);
                     rgba.put_pixel(
                         x,
@@ -316,7 +366,6 @@ impl SyntheticTachieClient {
             }
         }
 
-        // テーマ服装ボディ（マント・チュニック風台形）
         for y in 44..122_u32 {
             let t = (y - 44) as f32 / 78.0;
             let half_w = (12.0 + t * 14.0) as i32;
@@ -369,11 +418,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn build_request_json_matches_nano_banana_spec() {
+    fn endpoint_and_request_json_match_gemini_v1beta_generate_content() {
         let cfg = GenerationConfig {
             include_body_crop: true,
             ..GenerationConfig::default()
         };
+        let client = NanoBananaClient::new("test-key", cfg.clone(), None).unwrap();
+        assert_eq!(
+            client.endpoint_url(),
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-nano-banana-3:generateContent"
+        );
+
         let input = GenerationInput {
             person_id: PersonId::new("p-1"),
             face_crop_jpeg: vec![0xFF, 0xD8, 0xFF, 0xE0],
@@ -382,34 +437,30 @@ mod tests {
         let req = NanoBananaRequest::from_input(&cfg, &input).unwrap();
         let body = NanoBananaClient::build_request_json(&req);
 
-        assert_eq!(body["model"], "gemini-nano-banana-3");
-        assert_eq!(body["thinking_level"], "minimal");
-        assert_eq!(body["response_format"]["background"], "transparent");
-        assert_eq!(body["response_format"]["mime_type"], "image/png");
-        assert_eq!(body["response_format"]["image_size"], "2K");
-        // text + face_crop + body_crop = 3 inputs
-        assert_eq!(body["input"].as_array().unwrap().len(), 3);
+        assert_eq!(body["contents"][0]["role"], "user");
+        // text + face_crop + body_crop = 3 parts
+        assert_eq!(body["contents"][0]["parts"].as_array().unwrap().len(), 3);
+        assert_eq!(body["generationConfig"]["responseModalities"][0], "IMAGE");
+        assert_eq!(
+            body["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            "MINIMAL"
+        );
+        assert_eq!(
+            body["generationConfig"]["imageConfig"]["background"],
+            "TRANSPARENT"
+        );
+        assert_eq!(body["generationConfig"]["imageConfig"]["imageSize"], "2K");
     }
 
     #[test]
     fn parse_response_bytes_handles_raw_png_and_json_formats() {
         let png = SyntheticTachieClient::render_synthetic_png("p-1", "isekai-fantasy").unwrap();
 
-        // 1. 直接 PNG バイナリ
         let parsed_raw = NanoBananaClient::parse_response_bytes(Some("image/png"), &png).unwrap();
         let img = decode_and_validate_png(&parsed_raw).unwrap();
-        assert_eq!(img.pixel(0, 0), Some([0, 0, 0, 0])); // 四隅は透過
+        assert_eq!(img.pixel(0, 0), Some([0, 0, 0, 0]));
 
-        // 2. Interactions API JSON
         let b64 = BASE64_STANDARD.encode(&png);
-        let interactions_json =
-            serde_json::to_vec(&json!({ "outputs": [{ "type": "image", "data": b64 }] })).unwrap();
-        let parsed_inter =
-            NanoBananaClient::parse_response_bytes(Some("application/json"), &interactions_json)
-                .unwrap();
-        assert_eq!(parsed_inter, png);
-
-        // 3. generateContent API JSON
         let gc_json = serde_json::to_vec(&json!({
             "candidates": [{
                 "content": { "parts": [{ "inlineData": { "mimeType": "image/png", "data": b64 } }] }
@@ -419,5 +470,24 @@ mod tests {
         let parsed_gc =
             NanoBananaClient::parse_response_bytes(Some("application/json"), &gc_json).unwrap();
         assert_eq!(parsed_gc, png);
+
+        let interactions_json =
+            serde_json::to_vec(&json!({ "outputs": [{ "type": "image", "data": b64 }] })).unwrap();
+        let parsed_inter =
+            NanoBananaClient::parse_response_bytes(Some("application/json"), &interactions_json)
+                .unwrap();
+        assert_eq!(parsed_inter, png);
+    }
+
+    #[test]
+    fn free_tier_zero_quota_fails_fast_without_retry() {
+        assert!(!NanoBananaClient::is_retryable_status(
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            "Quota exceeded for metric ... limit: 0"
+        ));
+        assert!(NanoBananaClient::is_retryable_status(
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            "Resource exhausted, please retry shortly"
+        ));
     }
 }

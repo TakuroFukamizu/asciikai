@@ -18,32 +18,44 @@
 | 解像度 | `image_size: "2K"`（設定で調整可能） |
 | 推論レベル | `thinking_level`: `minimal` / `medium` / `high`（設定で調整可能、展示速度優先なら `minimal` 推奨） |
 
-### リクエストイメージ（設計書 5.2 準拠）
+### リクエスト仕様（Gemini API `v1beta` `generateContent` 実疎通確認済み）
+
+エンドポイント: `POST https://generativelanguage.googleapis.com/v1beta/models/gemini-nano-banana-3:generateContent`  
+ヘッダー: `x-goog-api-key: $GEMINI_API_KEY`
 
 ```json
 {
-  "model": "gemini-nano-banana-3",
-  "input": [
+  "contents": [
     {
-      "type": "text",
-      "text": "anime style, deformed cute face, isekai fantasy outfit, standing full body"
-    },
-    {
-      "type": "image",
-      "data": "<face_crop_base64>",
-      "mime_type": "image/jpeg"
+      "role": "user",
+      "parts": [
+        {
+          "text": "anime style, deformed cute face, isekai fantasy outfit, standing full body, transparent background"
+        },
+        {
+          "inlineData": {
+            "mimeType": "image/jpeg",
+            "data": "<face_crop_base64>"
+          }
+        }
+      ]
     }
   ],
-  "response_format": {
-    "type": "image",
-    "background": "transparent",
-    "mime_type": "image/png",
-    "image_size": "2K"
+  "generationConfig": {
+    "responseModalities": ["IMAGE"],
+    "thinkingConfig": {
+      "thinkingLevel": "MINIMAL"
+    },
+    "imageConfig": {
+      "aspectRatio": "3:4",
+      "imageSize": "2K",
+      "background": "TRANSPARENT"
+    }
   }
 }
 ```
 
-> **実装時の確認事項（Phase 3）**: Gemini API の実際のエンドポイントパス・Interactions API / `generateContent` の最新フィールド仕様は Phase 3 着手時に公式ドキュメントで最終確認し、必要に応じてリクエストビルダーのアダプタ層を調整する。
+> **課金要件**: `gemini-nano-banana-3` は Free Tier クォータが `limit: 0` のため、Google AI Studio で対象プロジェクトの課金を有効化した API キーが必要です。未有効時は HTTP 429 (`limit: 0`) で即時エラーログを出力します。
 
 ## 3. テーマ服装とプロンプト設計
 

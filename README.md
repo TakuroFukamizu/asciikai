@@ -15,7 +15,7 @@
 - **Rust**: `rustc >= 1.85`（Edition 2024 対応）
 - **Docker / Docker Compose**: ローカル Redis 起動用
 - **ONNX Runtime**: `libonnxruntime` 共有ライブラリ（macOS の場合は `brew install onnxruntime`）
-- **Gemini API キー**: Nano Banana 3 (`gemini-nano-banana-3`) 呼び出し用
+- **Gemini API キー（有料枠 / Billing 有効化必須）**: Nano Banana 3 (`gemini-nano-banana-3`) 呼び出し用。**Free Tier はクォータ上限が `0`（`HTTP 429`）のため、有料枠（Pay-as-you-go）が必須です。**
 - **Web カメラ**: PC 内蔵または USB カメラ（macOS ではターミナルへのカメラ権限許可が必要）
 
 ### 起動までの 5 ステップ
@@ -32,15 +32,28 @@ brew install onnxruntime
 
 #### 2. ONNX モデルを `models/` に配置する
 
-以下の 2 ファイルを `models/` 配下に配置します（取得・エクスポート手順の詳細は [models/README.md](models/README.md) を参照）。
+以下の 2 ファイルを `models/` 配下に配置します（高精度版や詳細は [models/README.md](models/README.md) を参照）。
 
-- `models/yolo_person.onnx` — 人物検出用 YOLO（例: `uvx --from ultralytics yolo export model=yolo11n.pt format=onnx imgsz=640 && mv yolo11n.onnx models/yolo_person.onnx`）
-- `models/face_embedding.onnx` — 顔 embedding 用 InsightFace（例: `buffalo_l` の `w600k_r50.onnx` または `buffalo_sc` の `w600k_mbf.onnx` をリネーム配置）
+```bash
+# 人物検出用 YOLO (YOLO11n → models/yolo_person.onnx)
+uvx --from ultralytics yolo export model=yolo11n.pt format=onnx imgsz=640
+mv yolo11n.onnx models/yolo_person.onnx
 
-#### 3. `GEMINI_API_KEY` を取得し、`.env` を設定する
+# 顔 embedding 用 InsightFace 公式 Releases (buffalo_sc 軽量版・約 15MB → models/face_embedding.onnx)
+curl -L -o /tmp/buffalo_sc.zip https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_sc.zip
+unzip -p /tmp/buffalo_sc.zip w600k_mbf.onnx > models/face_embedding.onnx
+rm -f /tmp/buffalo_sc.zip
+```
 
-1. [Google AI Studio (API Keys)](https://aistudio.google.com/apikey) を開き、Google アカウントでログインして **「API キーを作成」** をクリックしてキーをコピーします（画像生成モデル利用には Google Cloud プロジェクトの課金有効化が必要です）。
-2. テンプレートをコピーして `.env` を作成します。
+#### 3. `GEMINI_API_KEY`（有料枠）を取得し、`.env` を設定する
+
+> [!IMPORTANT]
+> **`gemini-nano-banana-3` は Gemini API の無料枠（Free Tier）では利用できません（クォータ `limit: 0` で `HTTP 429` エラーになります）。**  
+> 必ず Google AI Studio 上で対象プロジェクトの **課金（Pay-as-you-go / 有料枠）を有効化** した API キーを使用してください。
+
+1. [Google AI Studio (API Keys)](https://aistudio.google.com/apikey) を開き、Google アカウントでログインして **「API キーを作成」** をクリックします。
+2. 作成したキーに紐づく Google Cloud プロジェクトの **「課金を設定（Set up billing）」** から有料枠を有効化し、API キーをコピーします。
+3. テンプレートをコピーして `.env` を作成します。
 
 ```bash
 cp .env.example .env
@@ -224,6 +237,7 @@ asciikai/
 - **カメラが開けない**: `--features camera-native` を付けてビルドし、OS のカメラ権限（macOS の場合は「システム設定 → プライバシーとセキュリティ → カメラ」でターミナルアプリを許可）を付与してください。
 - **`Redis unreachable` が出る**: `make redis-up` で Docker Redis が起動しているか、`.env` の `REDIS_URL` が一致しているか確認してください。
 - **`GEMINI_API_KEY not set` または HTTP 401/403 が出る**: `.env` に有効な `GEMINI_API_KEY` が設定されているか、余分な空白やダミー文字列が入っていないか確認してください。
+- **`HTTP 429` / `limit: 0`（HUD に `GEN:0/1 ERR:1`）が出る**: `gemini-nano-banana-3` は Free Tier 枠が `0` のため、[Google AI Studio](https://aistudio.google.com/apikey) で API キーに紐づく Google Cloud プロジェクトの課金を有効化してください。課金有効化後に再起動すれば、未生成のまま Redis に残っていた個体も自動で再生成されます。
 
 ## ドキュメント & 実装レポート索引
 
