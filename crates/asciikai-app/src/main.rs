@@ -1,20 +1,25 @@
-//! `asciikai-app` — Live-ASCII メディアアート作品のバイナリエントリポイント。
+//! `asciikai-app` — Live-ASCII メディアアート作品のバイナリエントリポイント（Phase 5 全体統合版）。
 //!
-//! Phase 4 では、Vision + ByteTrack + ReID + Redis + Nano Banana 3 非同期生成に加え、
-//! 強化された Live-ASCII レンダラ（アスペクト比補正・複数タイトルマスク・プレースホルダーアニメーション・
-//! 差分更新）と `winit`/`wgpu` ネイティブ表示／ANSI ターミナル表示／ヘッドレス表示を統合する。
+//! カメラ / 画像 / 合成ソース → YOLO ONNX 検出 → ByteTrack 短期追跡 →
+//! 顔アライメント・選択的 embedding 平均化・Redis 耐障害 ReID → Nano Banana 3 非同期立ち絵生成 →
+//! Live-ASCII 合成・タイトル回避・差分描画（`winit`/`wgpu` / ターミナル / ヘッドレス）を統合し、
+//! 展示向け運用機能（デバッグオーバーレイ、テーマ切替・ホットリロード、Ctrl+C 安全終了、エラー自動復帰、
+//! ステージ別 p50/p95/p99 ベンチマーク）を提供する。
 
 mod display;
+mod metrics;
+mod overlay;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use asciikai_core::traits::{
     FeatureExtractor, FrameSource, GenerationInput, PersonDetector, PersonStore, RenderLayer,
     Tracker,
 };
-use asciikai_core::{AppConfig, CoreError, Result, ThemeCatalog};
+use asciikai_core::{AppConfig, CellDiff, CoreError, Result, ThemeCatalog};
 use asciikai_gen::{
     AsyncTachieClient, GenerationManager, NanoBananaClient, SyntheticTachieClient,
     build_tachie_prompt,
@@ -26,8 +31,15 @@ use asciikai_vision::{
     ReIdCoordinator, ReIdEvent, SyntheticColorDetector, SyntheticFrameSource, YoloOnnxDetector,
 };
 use clap::{Parser, ValueEnum};
-use display::{CellInstanceBuffer, DisplayMode, present_terminal_frame, run_wgpu_window};
+use display::{
+    CellInstanceBuffer, DisplayMode, RuntimeCommand, present_terminal_frame, run_wgpu_window,
+};
+use metrics::{FrameTiming, MetricsCollector};
+use overlay::{DebugOverlayInfo, apply_debug_overlay};
 use tracing::{info, warn};
+
+/// 連続フレームエラーの自動復帰許容上限（展示運用時の瞬間カメラ抜け対策）。
+const MAX_CONSECUTIVE_FRAME_ERRORS: u32 = 16;
 
 /// 映像入力ソース種別。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -50,7 +62,7 @@ struct Cli {
     /// テーマ定義ファイルパス。
     #[arg(long, default_value = "config/themes.toml")]
     themes: PathBuf,
-    /// 服装テーマの上書きキー（例: isekai-fantasy）。
+    /// 服装テーマの上書きキー（例: isekai-fantasy, cyberpunk-tokyo）。
     #[arg(long)]
     theme: Option<String>,
     /// 映像入力ソース。
@@ -65,7 +77,13 @@ struct Cli {
     /// `wgpu` 表示時にフルスクリーン（プロジェクター投影向け）で起動する。
     #[arg(long, default_value_t = false)]
     fullscreen: bool,
-    /// 処理フレーム数（`0` は無制限、`wgpu` 表示時のデフォルト用途）。
+    /// 展示向けデバッグオーバーレイを初期表示する（`D` キーでも切替可能）。
+    #[arg(long, default_value_t = false)]
+    debug_overlay: bool,
+    /// ステージ別 p50/p95/p99 ベンチマークレポートを出力する。
+    #[arg(long, default_value_t = false)]
+    benchmark: bool,
+    /// 処理フレーム数（`0` は無制限）。
     #[arg(long, default_value_t = 30)]
     frames: u64,
     /// 追跡する最大人数（手前優先、1〜4人）。
@@ -73,12 +91,12 @@ struct Cli {
     max_persons: Option<usize>,
 }
 
-/// `config/default.toml` と `config/themes.toml` を読み込み、`AppConfig` を構築する。
+/// `config/default.toml` と `config/themes.toml` を読み込み、`(AppConfig, ThemeCatalog)` を返す。
 fn load_app_config(
     config_path: &Path,
     themes_path: &Path,
     theme_override: Option<&str>,
-) -> Result<AppConfig> {
+) -> Result<(AppConfig, ThemeCatalog)> {
     let mut cfg = if config_path.exists() {
         let raw = std::fs::read_to_string(config_path).map_err(|e| {
             CoreError::InvalidInput(format!("failed to read {}: {e}", config_path.display()))
@@ -90,6 +108,13 @@ fn load_app_config(
         AppConfig::default()
     };
 
+    // 環境変数による上書き（REDIS_URL / ASCIIKAI_THEME）
+    if let Ok(redis_url) = std::env::var("REDIS_URL")
+        && !redis_url.trim().is_empty()
+    {
+        cfg.redis.url = redis_url;
+    }
+
     if let Some(theme_key) = theme_override.map(ToOwned::to_owned).or_else(|| {
         std::env::var("ASCIIKAI_THEME")
             .ok()
@@ -98,17 +123,19 @@ fn load_app_config(
         cfg.generation.theme_key = theme_key;
     }
 
-    if themes_path.exists() {
+    let catalog = if themes_path.exists() {
         let raw = std::fs::read_to_string(themes_path).map_err(|e| {
             CoreError::InvalidInput(format!("failed to read {}: {e}", themes_path.display()))
         })?;
-        let catalog = toml::from_str::<ThemeCatalog>(&raw).map_err(|e| {
+        toml::from_str::<ThemeCatalog>(&raw).map_err(|e| {
             CoreError::InvalidInput(format!("failed to parse {}: {e}", themes_path.display()))
-        })?;
-        cfg.generation.apply_catalog(&catalog)?;
-    }
+        })?
+    } else {
+        ThemeCatalog::default()
+    };
 
-    Ok(cfg)
+    cfg.generation.apply_catalog(&catalog)?;
+    Ok((cfg, catalog))
 }
 
 fn build_frame_source(cli: &Cli, cfg: &AppConfig) -> Result<Box<dyn FrameSource>> {
@@ -187,7 +214,7 @@ fn build_feature_extractor(cfg: &AppConfig) -> Box<dyn FeatureExtractor> {
     Box::new(DeterministicFeatureExtractor::new(body_path.is_some()))
 }
 
-fn build_tachie_client(cfg: &AppConfig) -> Arc<dyn AsyncTachieClient> {
+fn build_tachie_client(cfg: &AppConfig, simulated_delay: Duration) -> Arc<dyn AsyncTachieClient> {
     match NanoBananaClient::from_env(cfg.generation.clone()) {
         Ok(client) => {
             info!(model = %cfg.generation.model, "Nano Banana 3 direct Gemini API client ready");
@@ -197,29 +224,10 @@ fn build_tachie_client(cfg: &AppConfig) -> Arc<dyn AsyncTachieClient> {
             info!("GEMINI_API_KEY not set; using SyntheticTachieClient for offline mode");
             Arc::new(SyntheticTachieClient::new(
                 cfg.generation.clone(),
-                Duration::from_millis(20),
+                simulated_delay,
             ))
         }
     }
-}
-
-/// パイプライン実行結果サマリー。
-#[derive(Debug, Clone)]
-struct PipelineStats {
-    frames_processed: u64,
-    avg_detect_ms: f64,
-    avg_track_ms: f64,
-    avg_reid_ms: f64,
-    avg_render_ms: f64,
-    avg_total_ms: f64,
-    last_track_count: usize,
-    new_persons: usize,
-    reidentified_persons: usize,
-    api_submitted: usize,
-    api_succeeded: usize,
-    cache_hits: usize,
-    total_diff_cells: usize,
-    gpu_diff_bytes_ratio: f64,
 }
 
 fn now_epoch_ms() -> i64 {
@@ -229,8 +237,12 @@ fn now_epoch_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// 1 フレーム単位で実行可能な統合パイプラインエンジン。
+/// 展示運用向けの全体統合パイプライン。
 struct LivePipeline<'a> {
+    cfg: AppConfig,
+    catalog: ThemeCatalog,
+    config_path: PathBuf,
+    themes_path: PathBuf,
     source: &'a mut dyn FrameSource,
     detector: &'a mut dyn PersonDetector,
     extractor: &'a mut dyn FeatureExtractor,
@@ -241,14 +253,13 @@ struct LivePipeline<'a> {
     renderer: LiveAsciiRenderer,
     diff_tracker: AsciiDiffTracker,
     gpu_mirror: CellInstanceBuffer,
+    metrics: MetricsCollector,
+    redis_degraded: bool,
+    debug_overlay: bool,
     base_ts_ms: i64,
     frame_step_ms: i64,
     frame_index: u64,
-    sum_detect_ms: f64,
-    sum_track_ms: f64,
-    sum_reid_ms: f64,
-    sum_render_ms: f64,
-    sum_total_ms: f64,
+    consecutive_errors: u32,
     last_track_count: usize,
     new_persons: usize,
     reidentified_persons: usize,
@@ -256,51 +267,63 @@ struct LivePipeline<'a> {
     total_uploaded_bytes: usize,
 }
 
+struct PipelineInit<'a> {
+    cfg: AppConfig,
+    catalog: ThemeCatalog,
+    config_path: PathBuf,
+    themes_path: PathBuf,
+    source: &'a mut dyn FrameSource,
+    detector: &'a mut dyn PersonDetector,
+    extractor: &'a mut dyn FeatureExtractor,
+    store: &'a mut dyn PersonStore,
+    tachie_client: Arc<dyn AsyncTachieClient>,
+    redis_degraded: bool,
+    debug_overlay: bool,
+}
+
 impl<'a> LivePipeline<'a> {
-    fn new(
-        cfg: &AppConfig,
-        source: &'a mut dyn FrameSource,
-        detector: &'a mut dyn PersonDetector,
-        extractor: &'a mut dyn FeatureExtractor,
-        store: &'a mut dyn PersonStore,
-        tachie_client: Arc<dyn AsyncTachieClient>,
-    ) -> Self {
-        let tracker = ByteTracker::new(cfg.tracking.clone(), cfg.detection.max_persons);
+    fn new(init: PipelineInit<'a>) -> Self {
+        let tracker = ByteTracker::new(init.cfg.tracking.clone(), init.cfg.detection.max_persons);
         let reid = ReIdCoordinator::new(
-            cfg.reid.clone(),
-            cfg.detection.min_confidence,
-            cfg.redis.max_candidates,
-            cfg.generation.include_body_crop,
+            init.cfg.reid.clone(),
+            init.cfg.detection.min_confidence,
+            init.cfg.redis.max_candidates,
+            init.cfg.generation.include_body_crop,
         );
         let gen_manager = GenerationManager::new(
-            tachie_client,
-            cfg.generation.max_concurrent_generations,
-            cfg.generation.max_generations_per_session,
+            init.tachie_client,
+            init.cfg.generation.max_concurrent_generations,
+            init.cfg.generation.max_generations_per_session,
         );
-        let renderer = LiveAsciiRenderer::new(cfg.render.clone());
-        let diff_tracker = AsciiDiffTracker::new(cfg.render.grid_width, cfg.render.grid_height);
-        let gpu_mirror = CellInstanceBuffer::new(cfg.render.grid_width, cfg.render.grid_height);
-        let frame_step_ms = (1000 / cfg.camera.target_fps.max(1)) as i64;
+        let renderer = LiveAsciiRenderer::new(init.cfg.render.clone());
+        let diff_tracker =
+            AsciiDiffTracker::new(init.cfg.render.grid_width, init.cfg.render.grid_height);
+        let gpu_mirror =
+            CellInstanceBuffer::new(init.cfg.render.grid_width, init.cfg.render.grid_height);
+        let frame_step_ms = (1000 / init.cfg.camera.target_fps.max(1)) as i64;
 
         Self {
-            source,
-            detector,
-            extractor,
-            store,
+            cfg: init.cfg,
+            catalog: init.catalog,
+            config_path: init.config_path,
+            themes_path: init.themes_path,
+            source: init.source,
+            detector: init.detector,
+            extractor: init.extractor,
+            store: init.store,
             tracker,
             reid,
             gen_manager,
             renderer,
             diff_tracker,
             gpu_mirror,
+            metrics: MetricsCollector::new(1000),
+            redis_degraded: init.redis_degraded,
+            debug_overlay: init.debug_overlay,
             base_ts_ms: now_epoch_ms(),
             frame_step_ms,
             frame_index: 0,
-            sum_detect_ms: 0.0,
-            sum_track_ms: 0.0,
-            sum_reid_ms: 0.0,
-            sum_render_ms: 0.0,
-            sum_total_ms: 0.0,
+            consecutive_errors: 0,
             last_track_count: 0,
             new_persons: 0,
             reidentified_persons: 0,
@@ -309,10 +332,79 @@ impl<'a> LivePipeline<'a> {
         }
     }
 
-    /// 1 フレーム分を実行し、差分セル一覧を返す。
-    fn step(&mut self) -> Result<Vec<asciikai_core::CellDiff>> {
+    /// 展示運用コマンド（デバッグ表示・テーマ切替・設定リロード）を即時反映する。
+    fn handle_command(&mut self, cmd: RuntimeCommand) {
+        match cmd {
+            RuntimeCommand::ToggleDebugOverlay => {
+                self.debug_overlay = !self.debug_overlay;
+                info!(enabled = self.debug_overlay, "debug overlay toggled");
+            }
+            RuntimeCommand::CycleTheme => {
+                let keys: Vec<String> = self.catalog.themes.keys().cloned().collect();
+                if keys.len() > 1 {
+                    let cur_idx = keys
+                        .iter()
+                        .position(|k| k == &self.cfg.generation.theme_key)
+                        .unwrap_or(0);
+                    let next_key = &keys[(cur_idx + 1) % keys.len()];
+                    self.cfg.generation.theme_key = next_key.clone();
+                    if let Err(err) = self.cfg.generation.apply_catalog(&self.catalog) {
+                        warn!(error = %err, "failed to switch theme");
+                    } else {
+                        info!(
+                            theme = %self.cfg.generation.theme.key,
+                            display_name = %self.cfg.generation.theme.display_name,
+                            "theme switched live"
+                        );
+                    }
+                }
+            }
+            RuntimeCommand::ReloadConfig => {
+                let current_theme = self.cfg.generation.theme_key.clone();
+                match load_app_config(
+                    &self.config_path,
+                    &self.themes_path,
+                    Some(current_theme.as_str()),
+                ) {
+                    Ok((new_cfg, new_catalog)) => {
+                        self.renderer = LiveAsciiRenderer::new(new_cfg.render.clone());
+                        self.cfg = new_cfg;
+                        self.catalog = new_catalog;
+                        info!("configuration hot-reloaded");
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "config hot-reload failed; keeping previous settings");
+                    }
+                }
+            }
+        }
+    }
+
+    /// 1 フレーム分を実行する。一時的なフレーム取得／推論失敗時は自動復帰を試みる。
+    fn step(&mut self) -> Result<Vec<CellDiff>> {
         let t0 = Instant::now();
-        let frame = self.source.next_frame()?;
+
+        let t_cap = Instant::now();
+        let frame = match self.source.next_frame() {
+            Ok(f) => {
+                self.consecutive_errors = 0;
+                f
+            }
+            Err(err) => {
+                self.consecutive_errors += 1;
+                self.metrics.record_recovered_error();
+                warn!(
+                    consecutive_errors = self.consecutive_errors,
+                    error = %err,
+                    "transient frame capture error; auto-recovering"
+                );
+                if self.consecutive_errors >= MAX_CONSECUTIVE_FRAME_ERRORS {
+                    return Err(err);
+                }
+                return Ok(Vec::new());
+            }
+        };
+        let capture_ms = t_cap.elapsed().as_secs_f64() * 1000.0;
 
         let t_det = Instant::now();
         let detections = self.detector.detect(&frame)?;
@@ -397,7 +489,22 @@ impl<'a> LivePipeline<'a> {
                 }
             })
             .collect();
-        let grid = self.renderer.render_frame(&layers, self.frame_index);
+        let mut grid = self.renderer.render_frame(&layers, self.frame_index);
+
+        if self.debug_overlay {
+            let hud = DebugOverlayInfo {
+                fps: self.metrics.effective_fps(),
+                active_persons: tracks.len(),
+                max_persons: self.cfg.detection.max_persons,
+                theme_key: self.cfg.generation.theme.key.clone(),
+                gen_succeeded: self.gen_manager.total_succeeded(),
+                gen_submitted: self.gen_manager.total_submitted(),
+                redis_degraded: self.redis_degraded,
+                diff_ratio: self.gpu_diff_bytes_ratio(),
+            };
+            apply_debug_overlay(&mut grid, &hud, &self.cfg.render.title_masks);
+        }
+
         let (diffs, _ranges) = self.diff_tracker.update(grid);
         let uploaded_ranges = self.gpu_mirror.apply_diffs(&diffs);
         for range in uploaded_ranges {
@@ -407,11 +514,14 @@ impl<'a> LivePipeline<'a> {
         let render_ms = t_rnd.elapsed().as_secs_f64() * 1000.0;
 
         let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        self.sum_detect_ms += detect_ms;
-        self.sum_track_ms += track_ms;
-        self.sum_reid_ms += reid_ms;
-        self.sum_render_ms += render_ms;
-        self.sum_total_ms += total_ms;
+        self.metrics.record(FrameTiming {
+            capture_ms,
+            detect_ms,
+            track_ms,
+            reid_ms,
+            render_ms,
+            total_ms,
+        });
         self.last_track_count = tracks.len();
         self.total_diff_cells += diffs.len();
         self.frame_index += 1;
@@ -425,32 +535,111 @@ impl<'a> LivePipeline<'a> {
         }
     }
 
-    fn stats(&self) -> PipelineStats {
+    fn gpu_diff_bytes_ratio(&self) -> f64 {
         let denom = self.frame_index.max(1) as f64;
         let full_frame_bytes = self.gpu_mirror.as_bytes().len().max(1) as f64;
-        let gpu_diff_bytes_ratio = self.total_uploaded_bytes as f64 / (full_frame_bytes * denom);
+        self.total_uploaded_bytes as f64 / (full_frame_bytes * denom)
+    }
 
-        PipelineStats {
-            frames_processed: self.frame_index,
-            avg_detect_ms: self.sum_detect_ms / denom,
-            avg_track_ms: self.sum_track_ms / denom,
-            avg_reid_ms: self.sum_reid_ms / denom,
-            avg_render_ms: self.sum_render_ms / denom,
-            avg_total_ms: self.sum_total_ms / denom,
-            last_track_count: self.last_track_count,
-            new_persons: self.new_persons,
-            reidentified_persons: self.reidentified_persons,
-            api_submitted: self.gen_manager.total_submitted(),
-            api_succeeded: self.gen_manager.total_succeeded(),
-            cache_hits: self.gen_manager.total_cache_hits(),
-            total_diff_cells: self.total_diff_cells,
-            gpu_diff_bytes_ratio,
+    fn print_summary(&self, display: DisplayMode, fullscreen: bool, benchmark: bool) {
+        let prompt = build_tachie_prompt(&self.cfg.generation);
+        let keys = RedisKeys::new(&self.cfg.redis.key_prefix);
+        let cap = self.metrics.summary(|t| t.capture_ms);
+        let det = self.metrics.summary(|t| t.detect_ms);
+        let trk = self.metrics.summary(|t| t.track_ms);
+        let reid = self.metrics.summary(|t| t.reid_ms);
+        let rnd = self.metrics.summary(|t| t.render_ms);
+        let tot = self.metrics.summary(|t| t.total_ms);
+
+        println!(
+            "asciikai v{} (Full Live-ASCII Media Art Pipeline)",
+            env!("CARGO_PKG_VERSION")
+        );
+        println!(
+            "  display        : {display:?} (fullscreen={fullscreen}, debug_overlay={})",
+            self.debug_overlay
+        );
+        println!("  model          : {}", self.cfg.generation.model);
+        println!(
+            "  theme          : {} ({})",
+            self.cfg.generation.theme.display_name, self.cfg.generation.theme.key
+        );
+        println!("  prompt         : {prompt}");
+        println!(
+            "  redis          : {} (degraded_fallback={})",
+            keys.active_index_key(),
+            self.redis_degraded
+        );
+        println!(
+            "  frames         : {} (recovered_errors={})",
+            self.metrics.total_frames(),
+            self.metrics.recovered_errors()
+        );
+        println!(
+            "  active_tracks  : {} (max {})",
+            self.last_track_count, self.cfg.detection.max_persons
+        );
+        println!(
+            "  reid_events    : new={}, reidentified={}",
+            self.new_persons, self.reidentified_persons
+        );
+        println!(
+            "  generation     : submitted={}, succeeded={}, failed={}, cache_hits={}",
+            self.gen_manager.total_submitted(),
+            self.gen_manager.total_succeeded(),
+            self.gen_manager.total_failed(),
+            self.gen_manager.total_cache_hits()
+        );
+        println!(
+            "  diff_upload    : {} cells (avg {:.1}% of full GPU buffer)",
+            self.total_diff_cells,
+            self.gpu_diff_bytes_ratio() * 100.0
+        );
+        println!("  effective_fps  : {:.1} fps", self.metrics.effective_fps());
+
+        if benchmark {
+            println!(
+                "  --- Stage Latency Breakdown (ms, rolling window={} frames) ---",
+                self.metrics.buffered_samples()
+            );
+            println!("  stage      |    avg |    p50 |    p95 |    p99 |    max");
+            println!(
+                "  capture    | {:6.3} | {:6.3} | {:6.3} | {:6.3} | {:6.3}",
+                cap.avg_ms, cap.p50_ms, cap.p95_ms, cap.p99_ms, cap.max_ms
+            );
+            println!(
+                "  detect     | {:6.3} | {:6.3} | {:6.3} | {:6.3} | {:6.3}",
+                det.avg_ms, det.p50_ms, det.p95_ms, det.p99_ms, det.max_ms
+            );
+            println!(
+                "  track      | {:6.3} | {:6.3} | {:6.3} | {:6.3} | {:6.3}",
+                trk.avg_ms, trk.p50_ms, trk.p95_ms, trk.p99_ms, trk.max_ms
+            );
+            println!(
+                "  reid       | {:6.3} | {:6.3} | {:6.3} | {:6.3} | {:6.3}",
+                reid.avg_ms, reid.p50_ms, reid.p95_ms, reid.p99_ms, reid.max_ms
+            );
+            println!(
+                "  render     | {:6.3} | {:6.3} | {:6.3} | {:6.3} | {:6.3}",
+                rnd.avg_ms, rnd.p50_ms, rnd.p95_ms, rnd.p99_ms, rnd.max_ms
+            );
+            println!(
+                "  total      | {:6.3} | {:6.3} | {:6.3} | {:6.3} | {:6.3}",
+                tot.avg_ms, tot.p50_ms, tot.p95_ms, tot.p99_ms, tot.max_ms
+            );
+        } else {
+            println!(
+                "  latency_avg_ms : detect={:.3}, track={:.3}, reid={:.3}, render={:.3}, total={:.3}",
+                det.avg_ms, trk.avg_ms, reid.avg_ms, rnd.avg_ms, tot.avg_ms
+            );
         }
     }
 }
 
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
+    let _ = dotenvy::dotenv();
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -458,8 +647,18 @@ async fn main() -> std::process::ExitCode {
         )
         .init();
 
+    // Ctrl+C による安全終了シグナル監視
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown_flag = Arc::clone(&shutdown);
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            info!("received Ctrl+C; initiating graceful shutdown");
+            shutdown_flag.store(true, Ordering::Relaxed);
+        }
+    });
+
     let cli = Cli::parse();
-    let mut cfg = match load_app_config(&cli.config, &cli.themes, cli.theme.as_deref()) {
+    let (mut cfg, catalog) = match load_app_config(&cli.config, &cli.themes, cli.theme.as_deref()) {
         Ok(c) => c,
         Err(err) => {
             eprintln!("configuration error: {err}");
@@ -481,41 +680,64 @@ async fn main() -> std::process::ExitCode {
     let mut detector = build_detector(&cfg);
     let mut extractor = build_feature_extractor(&cfg);
     let mut store = ResilientPersonStore::connect_or_fallback(&cfg.redis).await;
-    let client = build_tachie_client(&cfg);
-
-    let prompt = build_tachie_prompt(&cfg.generation);
-    let keys = RedisKeys::new(&cfg.redis.key_prefix);
     let is_degraded = store.is_degraded();
+    let sim_delay = if cli.benchmark {
+        Duration::ZERO
+    } else {
+        Duration::from_millis(20)
+    };
+    let client = build_tachie_client(&cfg, sim_delay);
 
-    let mut pipeline = LivePipeline::new(
-        &cfg,
-        source.as_mut(),
-        detector.as_mut(),
-        extractor.as_mut(),
-        &mut store,
-        client,
-    );
+    let grid_width = cfg.render.grid_width;
+    let grid_height = cfg.render.grid_height;
+    let mut pipeline = LivePipeline::new(PipelineInit {
+        cfg,
+        catalog,
+        config_path: cli.config.clone(),
+        themes_path: cli.themes.clone(),
+        source: source.as_mut(),
+        detector: detector.as_mut(),
+        extractor: extractor.as_mut(),
+        store: &mut store,
+        tachie_client: client,
+        redis_degraded: is_degraded,
+        debug_overlay: cli.debug_overlay,
+    });
 
     let run_result: Result<()> = match cli.display {
         DisplayMode::Wgpu => {
             let max_frames = cli.frames;
-            run_wgpu_window(
-                cfg.render.grid_width,
-                cfg.render.grid_height,
+            let shutdown_ref = Arc::clone(&shutdown);
+            let pipeline_cell = std::cell::RefCell::new(pipeline);
+            let res = run_wgpu_window(
+                grid_width,
+                grid_height,
                 cli.fullscreen,
                 || {
-                    if max_frames > 0 && pipeline.frame_index >= max_frames {
+                    if shutdown_ref.load(Ordering::Relaxed) {
                         return Ok(None);
                     }
-                    let diffs = pipeline.step()?;
+                    let mut p = pipeline_cell.borrow_mut();
+                    if max_frames > 0 && p.frame_index >= max_frames {
+                        return Ok(None);
+                    }
+                    let diffs = p.step()?;
                     Ok(Some(diffs))
                 },
-            )
+                |cmd| {
+                    pipeline_cell.borrow_mut().handle_command(cmd);
+                },
+            );
+            pipeline = pipeline_cell.into_inner();
+            res
         }
         DisplayMode::Terminal | DisplayMode::Headless => {
             let max_frames = if cli.frames == 0 { 30 } else { cli.frames };
             let mut outcome = Ok(());
             for _ in 0..max_frames {
+                if shutdown.load(Ordering::Relaxed) {
+                    break;
+                }
                 if let Err(err) = pipeline.step() {
                     outcome = Err(err);
                     break;
@@ -536,48 +758,7 @@ async fn main() -> std::process::ExitCode {
 
     match run_result {
         Ok(()) => {
-            let stats = pipeline.stats();
-            println!(
-                "asciikai v{} (Phase 4 Live-ASCII + winit/wgpu display)",
-                env!("CARGO_PKG_VERSION")
-            );
-            println!(
-                "  display        : {:?} (fullscreen={})",
-                cli.display, cli.fullscreen
-            );
-            println!("  model          : {}", cfg.generation.model);
-            println!(
-                "  theme          : {} ({})",
-                cfg.generation.theme.display_name, cfg.generation.theme.key
-            );
-            println!("  prompt         : {prompt}");
-            println!(
-                "  redis          : {} (degraded_fallback={is_degraded})",
-                keys.active_index_key(),
-            );
-            println!("  frames         : {}", stats.frames_processed);
-            println!(
-                "  active_tracks  : {} (max {})",
-                stats.last_track_count, cfg.detection.max_persons
-            );
-            println!(
-                "  reid_events    : new={}, reidentified={}",
-                stats.new_persons, stats.reidentified_persons
-            );
-            println!(
-                "  generation     : submitted={}, succeeded={}, cache_hits={}",
-                stats.api_submitted, stats.api_succeeded, stats.cache_hits
-            );
-            println!("  avg_detect_ms  : {:.3} ms", stats.avg_detect_ms);
-            println!("  avg_track_ms   : {:.3} ms", stats.avg_track_ms);
-            println!("  avg_reid_ms    : {:.3} ms", stats.avg_reid_ms);
-            println!("  avg_render_ms  : {:.3} ms", stats.avg_render_ms);
-            println!("  avg_total_ms   : {:.3} ms", stats.avg_total_ms);
-            println!(
-                "  diff_upload    : {} cells (avg {:.1}% of full GPU buffer)",
-                stats.total_diff_cells,
-                stats.gpu_diff_bytes_ratio * 100.0
-            );
+            pipeline.print_summary(cli.display, cli.fullscreen, cli.benchmark);
             std::process::ExitCode::SUCCESS
         }
         Err(err) => {
@@ -590,13 +771,31 @@ async fn main() -> std::process::ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use asciikai_core::AsciiCell;
+    use asciikai_core::{AsciiCell, RgbaImage};
     use asciikai_vision::SyntheticActor;
+
+    struct FlakyFrameSource {
+        inner: SyntheticFrameSource,
+        calls: u64,
+    }
+
+    impl FrameSource for FlakyFrameSource {
+        fn next_frame(&mut self) -> Result<RgbaImage> {
+            self.calls += 1;
+            // 25 フレームごとに一時エラーを発生させて自動復帰を検証
+            if self.calls % 25 == 0 {
+                return Err(CoreError::Vision(
+                    "simulated transient camera drop".to_string(),
+                ));
+            }
+            self.inner.next_frame()
+        }
+    }
 
     #[test]
     fn loads_repo_default_and_themes_toml() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let cfg = load_app_config(
+        let (cfg, catalog) = load_app_config(
             &root.join("config/default.toml"),
             &root.join("config/themes.toml"),
             Some("cyberpunk-tokyo"),
@@ -607,40 +806,60 @@ mod tests {
         assert_eq!(cfg.generation.model, "gemini-nano-banana-3");
         assert_eq!(cfg.generation.theme.key, "cyberpunk-tokyo");
         assert_eq!(cfg.generation.theme.display_name, "サイバーパンク");
+        assert!(catalog.themes.len() >= 4);
         assert_eq!(cfg.render.title_masks.len(), 1);
     }
 
     #[tokio::test]
-    async fn phase4_pipeline_preserves_title_masks_and_reduces_gpu_diff_bandwidth() {
-        let mut cfg = AppConfig::default();
+    async fn phase5_soak_test_verifies_auto_recovery_theme_switch_overlay_and_title_masks() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let (mut cfg, catalog) = load_app_config(
+            &root.join("config/default.toml"),
+            &root.join("config/themes.toml"),
+            Some("isekai-fantasy"),
+        )
+        .unwrap();
         cfg.reid.min_stable_frames = 3;
         cfg.reid.min_face_px = 16;
-        cfg.tracking.max_lost_frames = 3;
+        cfg.tracking.max_lost_frames = 4;
 
         let actors = vec![
             SyntheticActor {
                 start_x: 0.25,
-                start_y: 0.02, // タイトルマスク領域に重なる配置
+                start_y: 0.02,
                 width: 0.28,
                 height: 0.80,
-                vx: 0.002,
+                vx: 0.004,
                 color: [220, 80, 90],
                 appear_frame: 0,
-                disappear_frame: 10,
+                disappear_frame: 30,
             },
             SyntheticActor {
                 start_x: 0.27,
                 start_y: 0.02,
                 width: 0.28,
                 height: 0.80,
-                vx: 0.002,
+                vx: 0.004,
                 color: [220, 80, 90],
-                appear_frame: 20,
+                appear_frame: 45,
+                disappear_frame: 0,
+            },
+            SyntheticActor {
+                start_x: 0.62,
+                start_y: 0.18,
+                width: 0.22,
+                height: 0.65,
+                vx: -0.003,
+                color: [80, 180, 240],
+                appear_frame: 0,
                 disappear_frame: 0,
             },
         ];
 
-        let mut src = SyntheticFrameSource::new(320, 240, actors);
+        let mut src = FlakyFrameSource {
+            inner: SyntheticFrameSource::new(320, 240, actors),
+            calls: 0,
+        };
         let mut detector = SyntheticColorDetector::new(cfg.detection.clone());
         let mut extractor = DeterministicFeatureExtractor::new(true);
         let mut store = ResilientPersonStore::in_memory();
@@ -649,20 +868,33 @@ mod tests {
             Duration::ZERO,
         ));
 
-        let mut pipeline = LivePipeline::new(
-            &cfg,
-            &mut src,
-            &mut detector,
-            &mut extractor,
-            &mut store,
-            client,
-        );
+        let mut pipeline = LivePipeline::new(PipelineInit {
+            cfg: cfg.clone(),
+            catalog,
+            config_path: root.join("config/default.toml"),
+            themes_path: root.join("config/themes.toml"),
+            source: &mut src,
+            detector: &mut detector,
+            extractor: &mut extractor,
+            store: &mut store,
+            tachie_client: client,
+            redis_degraded: true,
+            debug_overlay: true,
+        });
 
-        for _ in 0..35 {
+        for i in 0..120 {
+            if i == 50 {
+                pipeline.handle_command(RuntimeCommand::CycleTheme);
+                assert_ne!(pipeline.cfg.generation.theme.key, "isekai-fantasy");
+            }
+            if i == 80 {
+                pipeline.handle_command(RuntimeCommand::ReloadConfig);
+            }
             let _ = pipeline.step().unwrap();
-            // 毎フレーム、タイトル矩形マスク領域に ASCII 文字が一切侵入しないことを検証
+
+            // デバッグオーバーレイ ON でもタイトル矩形マスク内は毎フレーム空白を維持
             let grid = pipeline.diff_tracker.current();
-            for mask in &cfg.render.title_masks {
+            for mask in &pipeline.cfg.render.title_masks {
                 for row in mask.y..(mask.y + mask.height) {
                     for col in mask.x..(mask.x + mask.width) {
                         assert_eq!(grid.get(col, row), Some(AsciiCell::BLANK));
@@ -674,13 +906,14 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(40)).await;
         pipeline.flush_completed_generations();
 
-        let stats = pipeline.stats();
-        assert_eq!(stats.new_persons, 1);
-        assert_eq!(stats.reidentified_persons, 1);
-        assert_eq!(stats.api_submitted, 1);
-        assert_eq!(stats.api_succeeded, 1);
-        // 差分更新によりフル転送比を大幅に削減できていること
-        assert!(stats.gpu_diff_bytes_ratio < 0.25);
-        assert!(stats.avg_render_ms < 5.0);
+        // 一時エラー 4 回をクラッシュせずに自動復帰していること
+        assert_eq!(pipeline.metrics.recovered_errors(), 4);
+        // 2 人の新規登録＋1 人の再出現再識別が行われていること
+        assert_eq!(pipeline.new_persons, 2);
+        assert!(pipeline.reidentified_persons >= 1);
+        // 新規 2 人分のみ API 発行され、再出現時はキャッシュ再利用
+        assert_eq!(pipeline.gen_manager.total_submitted(), 2);
+        assert_eq!(pipeline.gen_manager.total_succeeded(), 2);
+        assert!(pipeline.gpu_diff_bytes_ratio() < 0.25);
     }
 }

@@ -29,6 +29,17 @@ pub enum DisplayMode {
     Headless,
 }
 
+/// 展示運用向けのランタイム操作コマンド（キーボードショートカット）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeCommand {
+    /// デバッグオーバーレイ表示のトグル（`D`）。
+    ToggleDebugOverlay,
+    /// 服装テーマを次のプリセットへ切替（`T`）。
+    CycleTheme,
+    /// 設定・テーマファイルのホットリロード（`R`）。
+    ReloadConfig,
+}
+
 /// GPU インスタンスバッファ 1 セル分のデータ（8 バイト、差分転送最適化用）。
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable, PartialEq, Eq)]
@@ -90,7 +101,6 @@ fn vs_main(
     @builtin(instance_index) iid: u32,
     inst: InstanceInput,
 ) -> VertexOutput {
-    // 2 三角形クワッド (0..6)
     var corners = array<vec2<f32>, 6>(
         vec2<f32>(0.0, 0.0),
         vec2<f32>(1.0, 0.0),
@@ -243,7 +253,6 @@ impl WgpuState {
         };
         surface.configure(&device, &surface_config);
 
-        // 内蔵 8x8 グリフアトラス (128x48 R8Unorm) をアップロード
         let atlas_bytes = build_glyph_atlas_r8();
         let atlas_size = wgpu::Extent3d {
             width: ATLAS_WIDTH,
@@ -417,7 +426,6 @@ impl WgpuState {
         }
     }
 
-    /// 差分セルのみを GPU インスタンスバッファへ部分アップロードする。
     fn upload_diffs(&mut self, diffs: &[CellDiff]) -> usize {
         let ranges = self.cpu_instances.apply_diffs(diffs);
         let mut uploaded_bytes = 0_usize;
@@ -478,29 +486,33 @@ impl WgpuState {
     }
 }
 
-/// `winit` + `wgpu` ネイティブウィンドウイベントループを起動する。
-pub fn run_wgpu_window<F>(
+/// `winit` + `wgpu` ネイティブウィンドウイベントループを起動する（展示向けショートカット対応）。
+pub fn run_wgpu_window<F, C>(
     grid_width: usize,
     grid_height: usize,
     fullscreen: bool,
     step_frame: F,
+    on_command: C,
 ) -> Result<()>
 where
     F: FnMut() -> Result<Option<Vec<CellDiff>>>,
+    C: FnMut(RuntimeCommand),
 {
-    struct App<F> {
+    struct App<F, C> {
         grid_width: usize,
         grid_height: usize,
         fullscreen: bool,
         window: Option<Arc<Window>>,
         gpu: Option<WgpuState>,
         step_frame: F,
+        on_command: C,
         fatal: Option<CoreError>,
     }
 
-    impl<F> ApplicationHandler for App<F>
+    impl<F, C> ApplicationHandler for App<F, C>
     where
         F: FnMut() -> Result<Option<Vec<CellDiff>>>,
+        C: FnMut(RuntimeCommand),
     {
         fn resumed(&mut self, event_loop: &ActiveEventLoop) {
             if self.window.is_some() {
@@ -521,7 +533,7 @@ where
                                 grid_width = self.grid_width,
                                 grid_height = self.grid_height,
                                 fullscreen = self.fullscreen,
-                                "winit/wgpu display initialized (F: fullscreen, Esc/Q: quit)"
+                                "winit/wgpu display initialized (F: fullscreen, D: debug HUD, T: theme, R: reload, Esc/Q: quit)"
                             );
                             win.request_redraw();
                             self.window = Some(win);
@@ -571,6 +583,9 @@ where
                             );
                         }
                     }
+                    KeyCode::KeyD => (self.on_command)(RuntimeCommand::ToggleDebugOverlay),
+                    KeyCode::KeyT => (self.on_command)(RuntimeCommand::CycleTheme),
+                    KeyCode::KeyR => (self.on_command)(RuntimeCommand::ReloadConfig),
                     _ => {}
                 },
                 WindowEvent::RedrawRequested => match (self.step_frame)() {
@@ -607,6 +622,7 @@ where
         window: None,
         gpu: None,
         step_frame,
+        on_command,
         fatal: None,
     };
     event_loop
