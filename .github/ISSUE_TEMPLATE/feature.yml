@@ -1,0 +1,34 @@
+name: 機能実装 / フェーズタスク
+description: ロードマップのタスクや機能改善を起票します
+title: "[Phase X] "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: phase
+    attributes:
+      label: 対象フェーズ
+      options:
+        - Phase 1 (カメラ・YOLO・ByteTrack)
+        - Phase 2 (顔アライメント・ReID・Redis)
+        - Phase 3 (Nano Banana 3 生成・キャッシュ)
+        - Phase 4 (ASCII描画・タイトル回避・表示)
+        - Phase 5 (統合・性能チューニング)
+        - その他 / 基盤改善
+    validations:
+      required: true
+  - type: textarea
+    id: goal
+    attributes:
+      label: 目的・背景
+      description: 設計書・ロードマップのどの要件に対応するか記載してください
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: 完了条件（DoD）
+      placeholder: |
+        - [ ] 単体テストが追加され `make verify` が通る
+        - [ ] 関連ドキュメント（docs/）が更新されている
+    validations:
+      required: true

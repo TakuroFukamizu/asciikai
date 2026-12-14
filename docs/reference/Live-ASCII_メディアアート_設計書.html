@@ -1,0 +1,406 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Live-ASCII メディアアート 設計書</title>
+<style>
+  :root {
+    --primary: #1F4E79;
+    --secondary: #2E75B6;
+    --accent: #5B9BD5;
+    --bg: #ffffff;
+    --text: #333333;
+    --border: #e0e0e0;
+    --code-bg: #f5f7fa;
+  }
+  * { box-sizing: border-box; }
+  body {
+    font-family: "Segoe UI", "Hiragino Sans", "Hiragino Kaku Gothic ProN", Meiryo, sans-serif;
+    line-height: 1.75;
+    color: var(--text);
+    max-width: 920px;
+    margin: 0 auto;
+    padding: 40px 24px;
+    background: var(--bg);
+  }
+  h1 {
+    color: var(--primary);
+    font-size: 1.9rem;
+    border-bottom: 3px solid var(--secondary);
+    padding-bottom: 8px;
+    margin-top: 2.8rem;
+  }
+  h2 {
+    color: var(--secondary);
+    font-size: 1.35rem;
+    margin-top: 2.2rem;
+    border-left: 4px solid var(--secondary);
+    padding-left: 12px;
+  }
+  h3 {
+    color: var(--primary);
+    font-size: 1.1rem;
+    margin-top: 1.6rem;
+  }
+  .header {
+    text-align: center;
+    margin-bottom: 3rem;
+    padding-bottom: 1.5rem;
+    border-bottom: 1px solid var(--border);
+  }
+  .header h1 { border: none; font-size: 2.1rem; margin: 0; }
+  .header .subtitle { font-size: 1.25rem; color: var(--secondary); margin: 0.4rem 0; }
+  .header .date { color: #666; font-size: 0.95rem; }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 1rem 0 1.5rem;
+    font-size: 0.92rem;
+  }
+  th, td {
+    border: 1px solid var(--border);
+    padding: 9px 11px;
+    text-align: left;
+    vertical-align: top;
+  }
+  th { background: var(--secondary); color: white; font-weight: 600; }
+  tr:nth-child(even) { background: #f8fafc; }
+  ul, ol { margin: 0.5rem 0 1rem 1.4rem; }
+  li { margin: 0.35rem 0; }
+  .diagram {
+    background: var(--code-bg);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 18px;
+    font-family: "Consolas", "Monaco", "Courier New", monospace;
+    font-size: 0.84rem;
+    line-height: 1.45;
+    overflow-x: auto;
+    white-space: pre;
+    margin: 1rem 0 1.5rem;
+  }
+  code {
+    background: var(--code-bg);
+    padding: 2px 6px;
+    border-radius: 4px;
+    font-family: "Consolas", "Monaco", monospace;
+    font-size: 0.88em;
+  }
+  pre.code {
+    background: #1e1e1e;
+    color: #d4d4d4;
+    padding: 16px;
+    border-radius: 8px;
+    overflow-x: auto;
+    font-size: 0.85rem;
+    line-height: 1.45;
+    margin: 1rem 0 1.5rem;
+  }
+  .schema {
+    background: #f0f4f8;
+    border-left: 4px solid var(--accent);
+    padding: 14px 18px;
+    margin: 1rem 0;
+    font-family: "Consolas", monospace;
+    font-size: 0.88rem;
+  }
+  .note, .reason, .rejected {
+    padding: 12px 16px;
+    margin: 1rem 0;
+    border-radius: 0 6px 6px 0;
+  }
+  .note { background: #fff8e6; border-left: 4px solid #f0ad4e; }
+  .reason { background: #e8f4fd; border-left: 4px solid var(--secondary); }
+  .rejected { background: #fdf2f2; border-left: 4px solid #c0392b; }
+  .reason strong, .rejected strong { display: block; margin-bottom: 4px; }
+  footer {
+    margin-top: 4rem;
+    padding-top: 1rem;
+    border-top: 1px solid var(--border);
+    text-align: center;
+    color: #888;
+    font-size: 0.85rem;
+  }
+</style>
+</head>
+<body>
+
+<div class="header">
+  <h1>Live-ASCII メディアアート作品</h1>
+  <div class="subtitle">実装指示書・設計書</div>
+  <div class="date">作成日: 2026年12月14日</div>
+</div>
+
+<h1>1. プロジェクト概要</h1>
+<p>カメラ映像をリアルタイムで解析し、検知した人物を個体として追跡・識別する。新規個体に対してはアニメ風にデフォルメした顔とテーマに沿った服装の立ち絵を生成し、Live-ASCIIスタイルで画面に描画するメディアアート作品。</p>
+<p>処理系は可能な限りRustに寄せ、高速化できる箇所は高速化する。画像生成はNano Banana 3（Gemini API）を直接呼び出す。</p>
+<div class="reason">
+  <strong>背景</strong>
+  元ネタはdextune氏のLive-ASCII作品。カメラに映った人を認識し、テーマに合わせた立ち絵に変換してASCIIで表示するインタラクティブ作品を目指す。話題性と検証のため、生成部分にNano Banana 3を採用する。
+</div>
+
+<h1>2. 機能要件</h1>
+
+<h2>2.1 人物検知・トラッキング</h2>
+<ul>
+  <li>カメラに映った人を1〜4人検出（手前優先：バウンディングボックス面積が大きい順）</li>
+  <li>顔と服装（外観）で個体認識</li>
+  <li>Redisで状態を永続化し、同一人物が再出現した場合は同一個体とみなす</li>
+  <li>短期は追跡（ByteTrack等）を主軸、長期はRedis＋複合特徴で再識別</li>
+</ul>
+
+<h2>2.2 立ち絵生成</h2>
+<ul>
+  <li>初めて検知した個体のみ実行（既存個体はキャッシュを再利用）</li>
+  <li>顔をアニメ風にデフォルメ</li>
+  <li>テーマごとの服装（例：異世界ファンタジー風）を着た立ち絵を生成</li>
+  <li>透過背景のPNGとして出力</li>
+</ul>
+
+<h2>2.3 描画</h2>
+<ul>
+  <li>Live-ASCIIスタイルで画面に描画</li>
+  <li>複数人を手前優先でレイヤー合成</li>
+  <li>イベントタイトルを表示する場合、ASCII文字がその領域を避ける</li>
+</ul>
+
+<h1>3. システムアーキテクチャ</h1>
+<p>コア処理はRustで実装する。Nano Banana 3はクラウドAPIのため、生成部分のみネットワーク呼び出しとなる。</p>
+
+<div class="reason">
+  <strong>なぜRust中心か</strong>
+  ユーザーから「処理系はできるだけRust/Wasmに寄せて高速化できるところは高速化してほしい。Pythonにこだわる必要はない」との指示あり。検出・トラッキング・特徴抽出・ASCII合成はすべてRustで実装可能。生成のみAPI呼び出し。
+</div>
+
+<div class="rejected">
+  <strong>ComfyUIは使わない</strong>
+  Nano Banana 3はローカルモデルではなくGoogleのAPIモデル（<code>gemini-nano-banana-3</code>）。ComfyUI Partner Nodeはラッパーに過ぎず、Comfyクレジット課金とプロセス常駐のオーバーヘッドが発生するだけ。パイプライン統合の観点からも、Rustから直接APIを叩く方が合理的。
+</div>
+
+<h2>3.1 全体構成</h2>
+<div class="diagram">[カメラ]
+   ↓
+[Rust: フレーム取得・前処理]
+   ↓
+[Rust: 人物検出・優先度付け] ──→ [Redis: 個体ID管理]
+   ↓
+[Rust: 顔+外観特徴抽出・ReID]
+   ├─ 既存個体 → トラッキング更新
+   └─ 新規個体 → [クロップ] → [Gemini API: Nano Banana 3] → 透過立ち絵
+                      ↓
+                [Redis: 立ち絵キャッシュ]
+                      ↓
+[Rust: ASCII合成・タイトル回避]
+   ↓
+[表示: 投影 / ウィンドウ / Wasmブラウザ]</div>
+
+<h2>3.2 技術スタック</h2>
+<table>
+  <thead>
+    <tr><th>役割</th><th>技術</th><th>備考</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>言語</td><td>Rust</td><td>メイン処理全体</td></tr>
+    <tr><td>カメラ/画像</td><td>nokhwa, image, opencv</td><td>フレーム取得・前処理</td></tr>
+    <tr><td>検出/推論</td><td>ort + YOLO/Face ONNX</td><td>高速推論</td></tr>
+    <tr><td>トラッキング</td><td>ByteTrack相当</td><td>短期の連続性確保</td></tr>
+    <tr><td>状態管理</td><td>Redis</td><td>個体・立ち絵キャッシュ</td></tr>
+    <tr><td>生成</td><td>Gemini API (gemini-nano-banana-3)</td><td>RustからHTTP直接呼び出し</td></tr>
+    <tr><td>ASCII描画</td><td>Rust自前実装</td><td>タイトルマスク対応</td></tr>
+    <tr><td>表示</td><td>winit/wgpu または Wasm</td><td>ネイティブ or ブラウザ</td></tr>
+    <tr><td>非同期</td><td>tokio</td><td>検出と生成を並行</td></tr>
+  </tbody>
+</table>
+
+<h1>4. 個体識別ロジック</h1>
+
+<h2>4.1 検討経緯と懸念</h2>
+<div class="rejected">
+  <strong>却下した単純なアプローチ</strong>
+  <ul>
+    <li><strong>服装の色ヒストグラムのみ</strong>: 被りやすい。同じ色の服を着た人が複数いると同一人物と誤認する。</li>
+    <li><strong>顔embedding単体</strong>: アジア人の顔認識は相対的に弱く、精度が不安定になりやすい懸念がある。</li>
+  </ul>
+</div>
+<div class="reason">
+  <strong>採用方針</strong>
+  「顔だけ」「色だけ」ではなく、追跡を主軸にしつつ、再出現時に複合特徴で判定する。性能（レイテンシ）をほぼ落とさない範囲で精度を確保する。
+</div>
+
+<h2>4.2 基本方針</h2>
+<ol>
+  <li><strong>短期（フレーム連続）</strong>: 追跡を主軸にする（ByteTrack等）。一瞬の検出ミスやオクルージョンをカバー。</li>
+  <li><strong>長期（再出現）</strong>: 位置で絞った候補に対して複合特徴で判定。</li>
+  <li>顔embeddingは主キーだが過信せず、外観特徴と併用する。</li>
+</ol>
+
+<h2>4.3 採用する手法（性能をほぼ落とさないもの）</h2>
+<table>
+  <thead>
+    <tr><th>手法</th><th>精度向上</th><th>性能影響</th><th>内容・理由</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>追跡の連続性</td>
+      <td>高（短期）</td>
+      <td>ほぼなし</td>
+      <td>ByteTrack等でフレーム間を連結。計算コストが非常に低く、短期の同一人物判定に強い。</td>
+    </tr>
+    <tr>
+      <td>マルチフレーム平均</td>
+      <td>中〜高</td>
+      <td>ほぼなし</td>
+      <td>数フレームの顔embeddingを平均化。単発のノイズや表情変化の影響を軽減。</td>
+    </tr>
+    <tr>
+      <td>顔アライメント</td>
+      <td>中</td>
+      <td>極小</td>
+      <td>embedding前に簡易アライメント。InsightFace系では標準的な前処理。</td>
+    </tr>
+    <tr>
+      <td>位置・速度フィルタ</td>
+      <td>中</td>
+      <td>なし</td>
+      <td>「遠くにワープした人」は候補から除外。計算コストゼロ。</td>
+    </tr>
+    <tr>
+      <td>相対高さ・アスペクト比</td>
+      <td>低〜中</td>
+      <td>なし</td>
+      <td>体型の粗い特徴。追加コストほぼゼロで弱い信号として使える。</td>
+    </tr>
+    <tr>
+      <td>選択的embedding更新</td>
+      <td>中</td>
+      <td>軽微</td>
+      <td>安定して検出できているフレームのみembeddingを更新。ノイズの多いフレームを除外。</td>
+    </tr>
+    <tr>
+      <td>Redis候補絞り込み</td>
+      <td>中</td>
+      <td>軽微</td>
+      <td>全員と比較せず、直近の位置が近い個体だけ比較。負荷を抑える。</td>
+    </tr>
+  </tbody>
+</table>
+
+<div class="note">
+  <strong>条件付きで検討可能なもの</strong>
+  <ul>
+    <li>軽いbody embedding（OSNet軽量版など）の追加：モデルが十分軽ければ顔と併用で被りを減らせる。</li>
+    <li>より強い顔モデルへの切り替え：人数が1〜4人なら全体への影響は限定的。</li>
+  </ul>
+</div>
+
+<div class="rejected">
+  <strong>性能を落とす可能性が高いため非推奨</strong>
+  <ul>
+    <li>毎フレームで重いReIDモデルを複数同時に回す</li>
+    <li>全履歴を総当たり比較する</li>
+    <li>高精度な3Dポーズや骨格推定を毎フレーム入れる</li>
+  </ul>
+</div>
+
+<h2>4.4 処理フロー</h2>
+<ol>
+  <li>毎フレーム: YOLO検出 → ByteTrackでトラック更新</li>
+  <li>安定フレームのみ: 顔アライメント → embedding取得 → 数フレーム平均を保持。相対高さ・アスペクト比も記録</li>
+  <li>再出現時: Redisから位置が近い候補のみ取得し、平均化顔embedding＋軽いbody embedding＋相対高さで比較</li>
+  <li>しきい値超過で同一個体、未満で新規登録</li>
+</ol>
+
+<h2>4.5 Redisスキーマ</h2>
+<div class="schema">person_id
+├── face_embedding_avg   # 数フレーム平均済み顔embedding（主キー）
+├── body_embedding       # 軽い外観embedding（補助、安定時のみ更新）
+├── relative_height      # 相対高さ
+├── bbox_aspect_ratio    # バウンディングボックスのアスペクト比
+├── last_seen_ts         # 最終検知時刻
+├── last_bbox            # 最終バウンディングボックス（位置フィルタ用）
+└── tachie_png           # 生成済み立ち絵（透過PNG）</div>
+
+<h1>5. 立ち絵生成（Nano Banana 3）</h1>
+<p>新規個体と判定された場合のみ実行する。ComfyUIは使用せず、RustからGemini APIを直接呼び出す。</p>
+
+<div class="reason">
+  <strong>直接APIにする理由</strong>
+  <ul>
+    <li>パイプライン統合が単純（検出→クロップ→API→Redis保存が一本で完結）</li>
+    <li>ComfyUIプロセスの常駐が不要</li>
+    <li>透過背景・参照画像・thinking_levelなどをコードで明示的に制御可能</li>
+    <li>コストがGemini APIの従量課金として直接見える</li>
+  </ul>
+</div>
+
+<h2>5.1 呼び出し仕様</h2>
+<ul>
+  <li>モデル: <code>gemini-nano-banana-3</code></li>
+  <li>呼び出し: Rustから <code>reqwest</code> でHTTP直接リクエスト（Interactions API または generateContent）</li>
+  <li>入力: 顔クロップ（必須）＋全身クロップ（任意）を参照画像として渡す</li>
+  <li>プロンプト例: <code>anime style, deformed cute face, isekai fantasy outfit, standing full body, transparent background</code></li>
+  <li>出力: 透過背景PNG（<code>background: transparent</code>）</li>
+  <li>生成結果はRedisにキャッシュし、以降は再利用</li>
+</ul>
+
+<h2>5.2 呼び出しイメージ（参考）</h2>
+<pre class="code">// 概念的なイメージ（実際のRust実装はreqwestでJSONを組み立てる）
+{
+  "model": "gemini-nano-banana-3",
+  "input": [
+    { "type": "text", "text": "anime style, deformed cute face, isekai fantasy outfit, standing full body" },
+    { "type": "image", "data": "<face_crop_base64>", "mime_type": "image/jpeg" }
+  ],
+  "response_format": {
+    "type": "image",
+    "background": "transparent",
+    "mime_type": "image/png",
+    "image_size": "2K"
+  }
+}</pre>
+
+<h2>5.3 注意事項</h2>
+<div class="note">
+  <ul>
+    <li>生成は非同期で実行。生成中はプレースホルダー（シルエット等）表示を検討</li>
+    <li>APIレイテンシ・コストを考慮し、新規個体のみに限定する</li>
+    <li><code>thinking_level</code>（minimal / medium / high）や解像度は必要に応じて調整可能</li>
+    <li>透過PNGがそのまま返るため、後処理で背景除去は不要</li>
+  </ul>
+</div>
+
+<h1>6. ASCII描画</h1>
+<ul>
+  <li>立ち絵（透過PNG）を輝度・色に基づきASCII文字にマッピング</li>
+  <li>複数人を手前優先でレイヤー合成（重なり処理）</li>
+  <li>タイトル領域: 事前に矩形マスクを定義し、その範囲にはASCII文字を描画しない（または空白にする）</li>
+  <li>差分更新でリアルタイム性を確保</li>
+</ul>
+
+<h1>7. 実装上の注意点</h1>
+<ul>
+  <li>検出・特徴抽出は毎フレームまたは間引きで実行。生成は新規個体のみ</li>
+  <li>Rustの非同期（tokio）で検出ループと生成を並行</li>
+  <li>ONNXモデルは <code>ort</code> crateで読み込み</li>
+  <li>Redisへの接続は接続プールを使用</li>
+  <li>表示はネイティブ（winit/wgpu）を優先。必要に応じてWasmも検討</li>
+  <li>テーマ服装は設定ファイルまたは起動引数で切り替え可能に</li>
+  <li>生成中のプレースホルダー表示を考慮（ユーザー体験のため）</li>
+</ul>
+
+<h1>8. 実装の進め方（推奨）</h1>
+<ol>
+  <li>カメラ取得＋YOLO検出＋ByteTrackのプロトタイプ</li>
+  <li>顔アライメント＋embedding平均化＋Redis連携＋再識別ロジック</li>
+  <li>Nano Banana 3直接呼び出しと透過PNG取得・キャッシュ</li>
+  <li>ASCIIレンダラ＋タイトル回避＋複数人合成</li>
+  <li>全体統合とパフォーマンス調整</li>
+</ol>
+
+<footer>
+  Live-ASCII メディアアート 設計書 — 2026年12月14日
+</footer>
+
+</body>
+</html>

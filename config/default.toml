@@ -1,0 +1,76 @@
+# asciikai アプリケーション設定（デフォルト）
+# 起動引数や環境変数で上書き可能
+
+[camera]
+device_index = 0
+width = 1280
+height = 720
+target_fps = 30
+
+[detection]
+# 手前優先（バウンディングボックス面積の大きい順）で追跡する最大人数
+max_persons = 4
+min_confidence = 0.50
+nms_iou_threshold = 0.45
+person_model_path = "models/yolo_person.onnx"
+face_model_path = "models/face_embedding.onnx"
+# 任意: 軽量 body embedding（Phase 2 実測後に必要に応じて有効化）
+body_model_path = ""
+
+[tracking]
+# ByteTrack 相当のパラメータ
+high_score_threshold = 0.60
+low_score_threshold = 0.20
+match_iou_threshold = 0.30
+max_lost_frames = 30
+
+[reid]
+# 安定フレーム判定（選択的 embedding 更新）
+min_stable_frames = 5
+embedding_avg_window = 8
+min_face_px = 48
+max_overlap_iou = 0.35
+
+# 位置・速度フィルタ（正規化座標 / 秒）
+max_velocity_per_sec = 1.50
+max_reid_gap_secs = 600
+
+# 複合特徴スコアリング重みとしきい値
+weight_face = 0.70
+weight_body = 0.20
+weight_geometry = 0.10
+match_threshold = 0.72
+
+[redis]
+url = "redis://127.0.0.1:6379"
+key_prefix = "asciikai"
+pool_size = 8
+person_ttl_secs = 86400
+# 候補絞り込みの上限件数（全履歴総当たりを避ける）
+max_candidates = 32
+
+[generation]
+model = "gemini-nano-banana-3"
+theme = "isekai-fantasy"
+image_size = "2K"
+# minimal / medium / high
+thinking_level = "minimal"
+max_concurrent_generations = 2
+timeout_secs = 30
+include_body_crop = false
+
+[render]
+grid_width = 160
+grid_height = 60
+# 暗→明 の ASCII 文字ランプ
+ascii_ramp = " .:-=+*#%@"
+alpha_threshold = 32
+color_mode = "rgb"
+
+# イベントタイトル回避用の矩形マスク（グリッド座標）
+# 例: 上部中央にタイトルを表示する場合
+[[render.title_masks]]
+x = 45
+y = 2
+width = 70
+height = 6

@@ -1,0 +1,27 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/asciikai-core",
+    "crates/asciikai-vision",
+    "crates/asciikai-store",
+    "crates/asciikai-gen",
+    "crates/asciikai-render",
+    "crates/asciikai-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+repository = "https://github.com/TakuroFukamizu/asciikai"
+authors = ["Takuro Fukamizu"]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"

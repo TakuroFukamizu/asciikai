@@ -1,0 +1,21 @@
+# 立ち絵生成テーマ服装プリセット
+# --theme <name> または config/default.toml の [generation].theme で切替可能
+
+base_style = "anime style, deformed cute face, standing full body, clean silhouette, front-facing"
+background_directive = "transparent background"
+
+[themes.isekai-fantasy]
+display_name = "異世界ファンタジー"
+outfit_prompt = "isekai fantasy outfit, adventurer cloak, ornate tunic, leather belt, boots"
+
+[themes.cyberpunk-tokyo]
+display_name = "サイバーパンク"
+outfit_prompt = "cyberpunk streetwear outfit, neon-trimmed tech jacket, futuristic visor accessories, urban boots"
+
+[themes.japanese-festival]
+display_name = "和風・祭"
+outfit_prompt = "modern Japanese festival kimono outfit, haori jacket with traditional wave pattern, obi sash"
+
+[themes.sci-fi-explorer]
+display_name = "SF 探検隊"
+outfit_prompt = "sleek sci-fi space explorer suit, minimalist white and cobalt armor accents, glowing badge"

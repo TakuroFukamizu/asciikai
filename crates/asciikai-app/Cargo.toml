@@ -1,0 +1,19 @@
+[package]
+name = "asciikai-app"
+description = "Main binary entrypoint for asciikai Live-ASCII media art installation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+asciikai-core = { path = "../asciikai-core" }
+asciikai-gen = { path = "../asciikai-gen" }
+asciikai-render = { path = "../asciikai-render" }
+asciikai-store = { path = "../asciikai-store" }
+asciikai-vision = { path = "../asciikai-vision" }
+
+[lints]
+workspace = true

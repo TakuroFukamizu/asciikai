@@ -1,0 +1,15 @@
+[package]
+name = "asciikai-store"
+description = "Redis person state store, candidate filtering, and tachie PNG cache for asciikai"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+asciikai-core = { path = "../asciikai-core" }
+
+[lints]
+workspace = true

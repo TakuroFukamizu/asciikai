@@ -1,0 +1,27 @@
+name: バグ報告
+description: 不具合や性能劣化を報告します
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: 事象の概要
+      description: 何が起きたか簡潔に記載してください
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: 再現手順
+      description: コマンド・設定・入力条件などを記載してください
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: 環境情報
+      placeholder: |
+        - OS:
+        - Rust バージョン:
+        - Redis / カメラ / ONNX ランタイム構成:

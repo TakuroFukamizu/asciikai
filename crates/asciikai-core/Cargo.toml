@@ -1,0 +1,12 @@
+[package]
+name = "asciikai-core"
+description = "Core domain types, configuration, errors, and trait boundaries for asciikai (Wasm-compatible)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,15 @@
+[package]
+name = "asciikai-render"
+description = "Pure Rust Live-ASCII renderer with foreground-priority compositing, title mask avoidance, and diff updates (Wasm-compatible)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+asciikai-core = { path = "../asciikai-core" }
+
+[lints]
+workspace = true
