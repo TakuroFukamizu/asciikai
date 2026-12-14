@@ -437,6 +437,7 @@ mod tests {
             bbox: BoundingBox::new(0.2, 0.1, 0.3, 0.7),
             confidence: 0.9,
             stable_frames: 2,
+            pose: None,
         };
         assert!(!gate.is_stable(&unstable, std::slice::from_ref(&unstable), 640, 480));
 
@@ -450,6 +451,7 @@ mod tests {
             bbox: BoundingBox::new(0.25, 0.12, 0.3, 0.7),
             confidence: 0.9,
             stable_frames: 5,
+            pose: None,
         };
         // 重なり IoU > 0.3 なので除外される
         assert!(!gate.is_stable(&stable_a, &[stable_a.clone(), overlapping_b], 640, 480));
@@ -479,6 +481,7 @@ mod tests {
             bbox,
             confidence: 0.95,
             stable_frames: 3,
+            pose: None,
         }];
         let ev1 = coord
             .process_frame(&frame_a, &mut tracks1, 10_000, &mut extractor, &mut store)
@@ -514,6 +517,7 @@ mod tests {
             bbox: bbox_return,
             confidence: 0.92,
             stable_frames: 3,
+            pose: None,
         }];
         let ev2 = coord
             .process_frame(
@@ -544,6 +548,7 @@ mod tests {
             bbox: BoundingBox::new(0.22, 0.15, 0.25, 0.55),
             confidence: 0.92,
             stable_frames: 3,
+            pose: None,
         }];
         let ev3 = coord
             .process_frame(&frame_b, &mut tracks3, 13_000, &mut extractor, &mut store)

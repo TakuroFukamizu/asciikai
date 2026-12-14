@@ -4,15 +4,18 @@
 
 pub mod background;
 pub mod glyphs;
+pub mod rig;
 
 use std::fmt::Write;
 
 use asciikai_core::traits::{AsciiRenderer, RenderLayer};
 use asciikai_core::{
-    AsciiCell, AsciiGrid, BoundingBox, CellDiff, ColorMode, RenderConfig, RgbaImage,
+    AsciiCell, AsciiGrid, BoundingBox, COCO_KEYPOINT_COUNT, CellDiff, ColorMode, Keypoint2D,
+    PersonPose, RenderConfig, RgbaImage,
 };
 
 pub use background::draw_theme_background;
+pub use rig::PoseRig2D;
 
 /// プレースホルダーアニメーションに用いる文字サイクル。
 const PLACEHOLDER_RAMP: [char; 4] = ['.', ':', '-', '='];
@@ -141,7 +144,7 @@ impl LiveAsciiRenderer {
 
         for layer in ordered {
             match layer.sprite {
-                Some(sprite) => self.draw_sprite(&mut grid, layer.bbox, sprite),
+                Some(sprite) => self.draw_sprite(&mut grid, layer, sprite, frame_index),
                 None => self.draw_placeholder(&mut grid, layer.bbox, frame_index),
             }
         }
@@ -211,10 +214,17 @@ impl LiveAsciiRenderer {
         Some((x0, y0, (x1 - x0).max(1), (y1 - y0).max(1)))
     }
 
-    fn draw_sprite(&self, grid: &mut AsciiGrid, bbox: BoundingBox, sprite: &RgbaImage) {
+    fn draw_sprite(
+        &self,
+        grid: &mut AsciiGrid,
+        layer: &RenderLayer<'_>,
+        sprite: &RgbaImage,
+        frame_index: u64,
+    ) {
         if sprite.width == 0 || sprite.height == 0 {
             return;
         }
+        let bbox = layer.bbox;
         let Some((x0, y0, x1, y1)) = self.grid_bounds(bbox) else {
             return;
         };
@@ -251,6 +261,50 @@ impl LiveAsciiRenderer {
                 (box_cols, target_rows, 0.0_f32, box_rows - target_rows)
             };
 
+        let base_x0 = x0 as f32 + offset_col;
+        let base_y0 = y0 as f32 + offset_row;
+
+        if let Some(live_screen_pose) = layer.live_pose {
+            let grid_w = self.config.grid_width as f32;
+            let grid_h = self.config.grid_height as f32;
+            let mut live_local_kps = [Keypoint2D::default(); COCO_KEYPOINT_COUNT];
+            for (i, kp) in live_screen_pose.keypoints.iter().enumerate() {
+                let u = ((kp.x * grid_w) - base_x0) / fit_cols;
+                let v = ((kp.y * grid_h) - base_y0) / fit_rows;
+                live_local_kps[i] = Keypoint2D::new(u, v, kp.confidence);
+            }
+            let live_local = PersonPose {
+                keypoints: live_local_kps,
+            };
+            let default_rest = PersonPose::default_a_pose_local();
+            let rest_local = layer.rest_pose.unwrap_or(&default_rest);
+            let rig = PoseRig2D::from_poses(rest_local, &live_local, sprite_aspect, frame_index);
+
+            let (min_u, min_v, max_u, max_v) = rig.posed_uv_bounds();
+            let draw_x0 = (base_x0 + min_u * fit_cols).floor().clamp(0.0, grid_w) as usize;
+            let draw_y0 = (base_y0 + min_v * fit_rows).floor().clamp(0.0, grid_h) as usize;
+            let draw_x1 = (base_x0 + max_u * fit_cols).ceil().clamp(0.0, grid_w) as usize;
+            let draw_y1 = (base_y0 + max_v * fit_rows).ceil().clamp(0.0, grid_h) as usize;
+
+            for row in draw_y0..draw_y1 {
+                let v = ((row as f32 + 0.5) - base_y0) / fit_rows;
+                for col in draw_x0..draw_x1 {
+                    if self.is_masked_by_title(col, row) {
+                        continue;
+                    }
+                    let u = ((col as f32 + 0.5) - base_x0) / fit_cols;
+                    let (src_u, src_v) = rig.inverse_skin(u, v);
+                    if !(0.0..1.0).contains(&src_u) || !(0.0..1.0).contains(&src_v) {
+                        continue;
+                    }
+                    let sx = trim_x0 + ((src_u * trim_w as f32).floor() as u32).min(trim_w - 1);
+                    let sy = trim_y0 + ((src_v * trim_h as f32).floor() as u32).min(trim_h - 1);
+                    self.plot_sprite_pixel(grid, sprite, col, row, sx, sy);
+                }
+            }
+            return;
+        }
+
         for row in y0..y1 {
             let local_r = (row - y0) as f32 - offset_row;
             if local_r < 0.0 || local_r >= fit_rows {
@@ -269,17 +323,29 @@ impl LiveAsciiRenderer {
                 }
                 let u = (local_c + 0.5) / fit_cols;
                 let sx = trim_x0 + ((u * trim_w as f32).floor() as u32).min(trim_w - 1);
-
-                if let Some([r, g, b, a]) = sprite.pixel(sx, sy)
-                    && a >= self.config.alpha_threshold
-                {
-                    let ch = self.map_luminance_to_char([r, g, b]);
-                    // 不透明ピクセルの極端な暗部（黒髪・黒輪郭）が背景黒に完全に溶けないよう最小視認下限を確保
-                    let lifted = [r.max(36), g.max(36), b.max(42)];
-                    let color = self.map_color(lifted);
-                    grid.set(col, row, AsciiCell { ch, color });
-                }
+                self.plot_sprite_pixel(grid, sprite, col, row, sx, sy);
             }
+        }
+    }
+
+    #[inline]
+    fn plot_sprite_pixel(
+        &self,
+        grid: &mut AsciiGrid,
+        sprite: &RgbaImage,
+        col: usize,
+        row: usize,
+        sx: u32,
+        sy: u32,
+    ) {
+        if let Some([r, g, b, a]) = sprite.pixel(sx, sy)
+            && a >= self.config.alpha_threshold
+        {
+            let ch = self.map_luminance_to_char([r, g, b]);
+            // 不透明ピクセルの極端な暗部（黒髪・黒輪郭）が背景黒に完全に溶けないよう最小視認下限を確保
+            let lifted = [r.max(36), g.max(36), b.max(42)];
+            let color = self.map_color(lifted);
+            grid.set(col, row, AsciiCell { ch, color });
         }
     }
 
@@ -505,10 +571,14 @@ mod tests {
             vec![RenderLayer {
                 bbox: BoundingBox::new(0.0, 0.0, 1.0, 1.0),
                 sprite: Some(&sprite),
+                live_pose: None,
+                rest_pose: None,
             }],
             vec![RenderLayer {
                 bbox: BoundingBox::new(0.0, 0.0, 1.0, 1.0),
                 sprite: None,
+                live_pose: None,
+                rest_pose: None,
             }],
         ] {
             let grid = renderer.render_frame(&layers, 3);
@@ -541,10 +611,14 @@ mod tests {
             RenderLayer {
                 bbox: BoundingBox::new(0.0, 0.0, 0.8, 0.8),
                 sprite: Some(&fg_sprite),
+                live_pose: None,
+                rest_pose: None,
             },
             RenderLayer {
                 bbox: BoundingBox::new(0.2, 0.2, 0.4, 0.4),
                 sprite: Some(&bg_sprite),
+                live_pose: None,
+                rest_pose: None,
             },
         ]);
 
@@ -570,10 +644,14 @@ mod tests {
             RenderLayer {
                 bbox: BoundingBox::new(0.0, 0.0, 0.5, 0.5),
                 sprite: Some(&bg),
+                live_pose: None,
+                rest_pose: None,
             },
             RenderLayer {
                 bbox: BoundingBox::new(0.0, 0.0, 1.0, 1.0),
                 sprite: Some(&transparent_fg),
+                live_pose: None,
+                rest_pose: None,
             },
         ]);
 
@@ -607,6 +685,8 @@ mod tests {
         let grid = mono.render(&[RenderLayer {
             bbox: BoundingBox::new(0.0, 0.0, 1.0, 0.8),
             sprite: Some(&tall_sprite),
+            live_pose: None,
+            rest_pose: None,
         }]);
         assert_eq!(grid.get(0, 4), Some(AsciiCell::BLANK));
         assert_ne!(grid.get(10, 4), Some(AsciiCell::BLANK));
@@ -642,6 +722,8 @@ mod tests {
         let grid = renderer.render(&[RenderLayer {
             bbox: BoundingBox::new(0.20, 0.50, 0.60, 0.50),
             sprite: Some(&sprite),
+            live_pose: None,
+            rest_pose: None,
         }]);
 
         // 頭頂部が bbox.y (= row 10) に揃い、横幅も bbox.width (= col 8..32) いっぱいに描画されること
@@ -712,18 +794,26 @@ mod tests {
             RenderLayer {
                 bbox: BoundingBox::new(0.05, 0.10, 0.25, 0.80),
                 sprite: Some(&sprite),
+                live_pose: None,
+                rest_pose: None,
             },
             RenderLayer {
                 bbox: BoundingBox::new(0.30, 0.15, 0.22, 0.72),
                 sprite: Some(&sprite),
+                live_pose: None,
+                rest_pose: None,
             },
             RenderLayer {
                 bbox: BoundingBox::new(0.55, 0.20, 0.18, 0.60),
                 sprite: Some(&sprite),
+                live_pose: None,
+                rest_pose: None,
             },
             RenderLayer {
                 bbox: BoundingBox::new(0.76, 0.25, 0.15, 0.50),
                 sprite: Some(&sprite),
+                live_pose: None,
+                rest_pose: None,
             },
         ];
 
@@ -737,5 +827,89 @@ mod tests {
         let ansi = format_ansi_frame(&grid);
         assert!(ansi.contains("\x1b[38;2;"));
         assert!(!format_plain_text(&grid).trim().is_empty());
+    }
+
+    #[test]
+    fn pose_deformed_sprite_moves_raised_arm_and_respects_title_mask() {
+        let mask = TitleMask {
+            x: 0,
+            y: 0,
+            width: 80,
+            height: 4,
+        };
+        let cfg = RenderConfig {
+            grid_width: 80,
+            grid_height: 40,
+            ascii_ramp: ".:#".to_string(),
+            title_masks: vec![mask],
+            ..RenderConfig::default()
+        };
+        let renderer = LiveAsciiRenderer::new(cfg).with_cell_aspect_ratio(0.5);
+
+        // 80x160 の簡易人型立ち絵: 体幹 (u=0.35..0.65, v=0.05..0.95) + 左腕 (u=0.65..0.88, v=0.28..0.58)
+        let mut pixels = vec![0_u8; 80 * 160 * 4];
+        for y in 8..152_u32 {
+            for x in 28..52_u32 {
+                let idx = ((y * 80 + x) * 4) as usize;
+                pixels[idx..idx + 4].copy_from_slice(&[180, 180, 220, 255]);
+            }
+        }
+        // 左腕だけ明るい緑で塗る
+        for y in 44..92_u32 {
+            for x in 52..72_u32 {
+                let idx = ((y * 80 + x) * 4) as usize;
+                pixels[idx..idx + 4].copy_from_slice(&[60, 240, 80, 255]);
+            }
+        }
+        let sprite = RgbaImage::new(80, 160, pixels).unwrap();
+
+        let bbox = BoundingBox::new(0.25, 0.20, 0.40, 0.70);
+        let rest_local = PersonPose::default_a_pose_local();
+
+        // スクリーン座標へ変換した live_pose で左腕を肩より高く挙げる
+        let mut live_screen = rest_local;
+        for kp in &mut live_screen.keypoints {
+            kp.x = bbox.x + kp.x * bbox.width;
+            kp.y = bbox.y + kp.y * bbox.height;
+        }
+        let ls = live_screen.keypoints[asciikai_core::kp::LEFT_SHOULDER];
+        live_screen.keypoints[asciikai_core::kp::LEFT_ELBOW] =
+            Keypoint2D::new(ls.x + 0.08, ls.y - 0.12, 0.95);
+        live_screen.keypoints[asciikai_core::kp::LEFT_WRIST] =
+            Keypoint2D::new(ls.x + 0.14, ls.y - 0.24, 0.95);
+
+        let grid = renderer.render_frame(
+            &[RenderLayer {
+                bbox,
+                sprite: Some(&sprite),
+                live_pose: Some(&live_screen),
+                rest_pose: Some(&rest_local),
+            }],
+            1,
+        );
+
+        // タイトルマスク領域は腕を高く挙げても必ず BLANK のまま
+        for row in 0..4 {
+            for col in 0..80 {
+                assert_eq!(grid.get(col, row), Some(AsciiCell::BLANK));
+            }
+        }
+
+        // 肩より上（row 4..14, col 45..70）に緑色の腕ピクセルが出現していること
+        let mut green_cells_above_shoulder = 0_usize;
+        for row in 4..16 {
+            for col in 45..75 {
+                if let Some(cell) = grid.get(col, row)
+                    && cell.ch != ' '
+                    && cell.color[1] > cell.color[0] + 40
+                {
+                    green_cells_above_shoulder += 1;
+                }
+            }
+        }
+        assert!(
+            green_cells_above_shoulder >= 4,
+            "raised green arm should appear above shoulder, got {green_cells_above_shoulder} cells"
+        );
     }
 }

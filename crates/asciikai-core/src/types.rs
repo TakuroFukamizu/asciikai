@@ -112,6 +112,116 @@ impl BoundingBox {
     }
 }
 
+/// COCO 17 点 2D 骨格キーポイントの総数。
+pub const COCO_KEYPOINT_COUNT: usize = 17;
+
+/// COCO 17 点キーポイントのインデックス定数。
+pub mod kp {
+    /// 鼻。
+    pub const NOSE: usize = 0;
+    /// 左目（被写体基準）。
+    pub const LEFT_EYE: usize = 1;
+    /// 右目（被写体基準）。
+    pub const RIGHT_EYE: usize = 2;
+    /// 左耳。
+    pub const LEFT_EAR: usize = 3;
+    /// 右耳。
+    pub const RIGHT_EAR: usize = 4;
+    /// 左肩。
+    pub const LEFT_SHOULDER: usize = 5;
+    /// 右肩。
+    pub const RIGHT_SHOULDER: usize = 6;
+    /// 左肘。
+    pub const LEFT_ELBOW: usize = 7;
+    /// 右肘。
+    pub const RIGHT_ELBOW: usize = 8;
+    /// 左手首。
+    pub const LEFT_WRIST: usize = 9;
+    /// 右手首。
+    pub const RIGHT_WRIST: usize = 10;
+    /// 左腰。
+    pub const LEFT_HIP: usize = 11;
+    /// 右腰。
+    pub const RIGHT_HIP: usize = 12;
+    /// 左膝。
+    pub const LEFT_KNEE: usize = 13;
+    /// 右膝。
+    pub const RIGHT_KNEE: usize = 14;
+    /// 左足首。
+    pub const LEFT_ANKLE: usize = 15;
+    /// 右足首。
+    pub const RIGHT_ANKLE: usize = 16;
+}
+
+/// 正規化座標 (`0.0..=1.0`) における 1 点の 2D 骨格キーポイント。
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct Keypoint2D {
+    /// X 座標（正規化）。
+    pub x: f32,
+    /// Y 座標（正規化）。
+    pub y: f32,
+    /// 検出信頼度 (`0.0..=1.0`)。
+    pub confidence: f32,
+}
+
+impl Keypoint2D {
+    /// 新しいキーポイントを作成する。
+    pub const fn new(x: f32, y: f32, confidence: f32) -> Self {
+        Self { x, y, confidence }
+    }
+}
+
+/// COCO 17 点の 2D 人物骨格。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PersonPose {
+    /// COCO 順（`kp::NOSE..=kp::RIGHT_ANKLE`）の 17 キーポイント。
+    pub keypoints: [Keypoint2D; COCO_KEYPOINT_COUNT],
+}
+
+impl PersonPose {
+    /// アニメ立ち絵（正面 A-pose・透過余白トリミング後のローカル `[0..1]` 座標系）の標準基準骨格を返す。
+    pub const fn default_a_pose_local() -> Self {
+        Self {
+            keypoints: [
+                Keypoint2D::new(0.50, 0.22, 1.0), // 0: NOSE
+                Keypoint2D::new(0.56, 0.18, 1.0), // 1: LEFT_EYE
+                Keypoint2D::new(0.44, 0.18, 1.0), // 2: RIGHT_EYE
+                Keypoint2D::new(0.64, 0.20, 1.0), // 3: LEFT_EAR
+                Keypoint2D::new(0.36, 0.20, 1.0), // 4: RIGHT_EAR
+                Keypoint2D::new(0.64, 0.37, 1.0), // 5: LEFT_SHOULDER
+                Keypoint2D::new(0.36, 0.37, 1.0), // 6: RIGHT_SHOULDER
+                Keypoint2D::new(0.76, 0.49, 1.0), // 7: LEFT_ELBOW
+                Keypoint2D::new(0.24, 0.49, 1.0), // 8: RIGHT_ELBOW
+                Keypoint2D::new(0.84, 0.60, 1.0), // 9: LEFT_WRIST
+                Keypoint2D::new(0.16, 0.60, 1.0), // 10: RIGHT_WRIST
+                Keypoint2D::new(0.58, 0.62, 1.0), // 11: LEFT_HIP
+                Keypoint2D::new(0.42, 0.62, 1.0), // 12: RIGHT_HIP
+                Keypoint2D::new(0.60, 0.78, 1.0), // 13: LEFT_KNEE
+                Keypoint2D::new(0.40, 0.78, 1.0), // 14: RIGHT_KNEE
+                Keypoint2D::new(0.62, 0.94, 1.0), // 15: LEFT_ANKLE
+                Keypoint2D::new(0.38, 0.94, 1.0), // 16: RIGHT_ANKLE
+            ],
+        }
+    }
+
+    /// 指定キーポイントが `min_conf` 以上なら `(x, y)` を返す。
+    pub fn get(&self, idx: usize, min_conf: f32) -> Option<(f32, f32)> {
+        let k = self.keypoints.get(idx)?;
+        if k.confidence >= min_conf {
+            Some((k.x, k.y))
+        } else {
+            None
+        }
+    }
+
+    /// 2 点が共に `min_conf` 以上なら中点 `(mx, my)` を返す。
+    pub fn midpoint(&self, a: usize, b: usize, min_conf: f32) -> Option<(f32, f32)> {
+        let (ax, ay) = self.get(a, min_conf)?;
+        let (bx, by) = self.get(b, min_conf)?;
+        Some(((ax + bx) * 0.5, (ay + by) * 0.5))
+    }
+}
+
 /// 人物検出器（YOLO 等）の 1 件の検出結果。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Detection {
@@ -119,6 +229,9 @@ pub struct Detection {
     pub bbox: BoundingBox,
     /// 検出信頼度 (`0.0..=1.0`)。
     pub confidence: f32,
+    /// YOLO-pose 使用時に同時抽出された 2D 骨格（検出専用モデル時は `None`）。
+    #[serde(default)]
+    pub pose: Option<PersonPose>,
 }
 
 /// 短期トラッカーが維持する追跡中の人物状態。
@@ -134,6 +247,9 @@ pub struct Track {
     pub confidence: f32,
     /// 安定して連続検出されたフレーム数。
     pub stable_frames: u32,
+    /// 最新の 2D 骨格（YOLO-pose 使用時）。
+    #[serde(default)]
+    pub pose: Option<PersonPose>,
 }
 
 /// L2 正規化を前提とした特徴ベクトル（顔 embedding / 軽量 body embedding）。

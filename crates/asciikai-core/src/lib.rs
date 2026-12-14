@@ -14,6 +14,7 @@ pub use config::{
 };
 pub use error::{CoreError, Result};
 pub use types::{
-    AsciiCell, AsciiGrid, BoundingBox, CellDiff, Detection, Embedding, Frame, PersonId,
-    PersonRecord, RgbaImage, TitleMask, Track, TrackId, TrackState,
+    AsciiCell, AsciiGrid, BoundingBox, COCO_KEYPOINT_COUNT, CellDiff, Detection, Embedding, Frame,
+    Keypoint2D, PersonId, PersonPose, PersonRecord, RgbaImage, TitleMask, Track, TrackId,
+    TrackState, kp,
 };
