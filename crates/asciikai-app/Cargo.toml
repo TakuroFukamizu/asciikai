@@ -1,6 +1,6 @@
 [package]
 name = "asciikai-app"
-description = "Main binary entrypoint for asciikai Live-ASCII media art installation"
+description = "Main binary entrypoint for asciikai Live-ASCII avatar renderer"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
