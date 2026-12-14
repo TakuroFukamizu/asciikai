@@ -21,7 +21,7 @@ use asciikai_core::traits::{
     Tracker,
 };
 use asciikai_core::{
-    AppConfig, CellDiff, CoreError, PersonId, PersonPose, Result, ThemeCatalog, TrackId,
+    AppConfig, CellDiff, CoreError, PersonId, PersonPose, Result, ThemeCatalog, Track, TrackId,
 };
 use asciikai_gen::{
     AsyncTachieClient, GenerationManager, NanoBananaClient, SyntheticTachieClient,
@@ -47,6 +47,10 @@ use tracing::{info, warn};
 
 /// 連続フレームエラーの自動復帰許容上限（展示運用時の瞬間カメラ抜け対策）。
 const MAX_CONSECUTIVE_FRAME_ERRORS: u32 = 16;
+/// 通常距離の人物が一瞬検出欠損した際に描画を保持する猶予フレーム数（約 0.27 秒 @ 30fps）。
+const NORMAL_HOLD_FRAMES: u32 = 8;
+/// カメラ近距離（bbox 面積 >= 0.30）で顔がアップになり検出が抜けた際の描画保持猶予（約 1.0 秒 @ 30fps）。
+const CLOSEUP_HOLD_FRAMES: u32 = 30;
 
 /// 映像入力ソース種別。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -185,7 +189,18 @@ fn build_detector(cfg: &AppConfig) -> Box<dyn PersonDetector> {
     if model_path.exists() {
         match YoloOnnxDetector::from_file(model_path, cfg.detection.clone()) {
             Ok(det) => {
-                info!(path = %model_path.display(), "YOLO ONNX detector initialized");
+                // 近距離の顔アップ等で信頼度が下がった場合も ByteTrack Stage 2 で救済できるよう
+                // low_score_threshold まで検出候補を通す
+                let emit_conf = cfg
+                    .tracking
+                    .low_score_threshold
+                    .min(cfg.detection.min_confidence);
+                let det = det.with_emit_min_confidence(emit_conf);
+                info!(
+                    path = %model_path.display(),
+                    emit_min_confidence = emit_conf,
+                    "YOLO ONNX detector initialized"
+                );
                 return Box::new(det);
             }
             Err(err) => {
@@ -275,6 +290,8 @@ struct LivePipeline<'a> {
     tracker: ByteTracker,
     pose_smoother: PoseSmoother,
     rest_poses: HashMap<PersonId, PersonPose>,
+    /// 瞬間的な検出欠損（特に近距離の顔アップ）でキャラが点滅・消失するのを防ぐ描画保持キャッシュ。
+    held_tracks: HashMap<TrackId, (Track, u32)>,
     reid: ReIdCoordinator,
     gen_manager: GenerationManager,
     renderer: LiveAsciiRenderer,
@@ -344,6 +361,7 @@ impl<'a> LivePipeline<'a> {
             tracker,
             pose_smoother: PoseSmoother::default(),
             rest_poses: HashMap::new(),
+            held_tracks: HashMap::new(),
             reid,
             gen_manager,
             renderer,
@@ -539,8 +557,43 @@ impl<'a> LivePipeline<'a> {
             }
         }
 
-        // 立ち絵が準備できた個体について、基準骨格（Rest Pose）を初回のみ自動抽出してキャッシュ
+        // 検出が瞬間的に途切れたトラック（特に近距離の顔アップ）を短時間保持して描画消失を防ぐ
         for track in &tracks {
+            if track.stable_frames >= 2 {
+                self.held_tracks.insert(track.track_id, (track.clone(), 0));
+            }
+        }
+        let mut render_tracks = tracks.clone();
+        let mut expired_held = Vec::new();
+        for (&tid, (held, missing)) in &mut self.held_tracks {
+            if tracks.iter().any(|t| t.track_id == tid) {
+                continue;
+            }
+            // 別トラックが同じ位置を引き継いだ場合は二重描画を避けて即座に破棄
+            if tracks.iter().any(|t| t.bbox.iou(&held.bbox) >= 0.45) {
+                expired_held.push(tid);
+                continue;
+            }
+            *missing = missing.saturating_add(1);
+            let grace = if held.bbox.area() >= 0.30 {
+                CLOSEUP_HOLD_FRAMES
+            } else {
+                NORMAL_HOLD_FRAMES
+            };
+            if *missing <= grace {
+                if render_tracks.len() < self.cfg.detection.max_persons {
+                    render_tracks.push(held.clone());
+                }
+            } else {
+                expired_held.push(tid);
+            }
+        }
+        for tid in expired_held {
+            self.held_tracks.remove(&tid);
+        }
+
+        // 立ち絵が準備できた個体について、基準骨格（Rest Pose）を初回のみ自動抽出してキャッシュ
+        for track in &render_tracks {
             if let Some(pid) = &track.person_id
                 && !self.rest_poses.contains_key(pid)
                 && let Some(sprite) = self.gen_manager.sprite_for(pid)
@@ -557,7 +610,7 @@ impl<'a> LivePipeline<'a> {
         let t_rnd = Instant::now();
         // 生成待機中（または生成失敗時）は、幾何学シルエットではなくカメラ映像の本人クロップを
         // リアルタイム Live-ASCII プレビューとして描画し、立ち絵完了と同時に透過立ち絵へ切り替える。
-        let live_crops: Vec<Option<asciikai_core::RgbaImage>> = tracks
+        let live_crops: Vec<Option<asciikai_core::RgbaImage>> = render_tracks
             .iter()
             .map(|t| {
                 let has_ready = t
@@ -573,7 +626,7 @@ impl<'a> LivePipeline<'a> {
             })
             .collect();
 
-        let layers: Vec<RenderLayer<'_>> = tracks
+        let layers: Vec<RenderLayer<'_>> = render_tracks
             .iter()
             .zip(&live_crops)
             .map(|(t, live_crop)| {
@@ -610,7 +663,7 @@ impl<'a> LivePipeline<'a> {
                 self.frame_index,
                 &self.cfg.render.title_masks,
             );
-            for track in &tracks {
+            for track in &render_tracks {
                 if track
                     .person_id
                     .as_ref()
@@ -637,7 +690,7 @@ impl<'a> LivePipeline<'a> {
             let gen_error_hint = self.gen_manager.last_error().map(summarize_api_error);
             let hud = DebugOverlayInfo {
                 fps: self.metrics.effective_fps(),
-                active_persons: tracks.len(),
+                active_persons: render_tracks.len(),
                 max_persons: self.cfg.detection.max_persons,
                 theme_key: self.cfg.generation.theme.key.clone(),
                 gen_succeeded: self.gen_manager.total_succeeded(),
@@ -668,7 +721,7 @@ impl<'a> LivePipeline<'a> {
             render_ms,
             total_ms,
         });
-        self.last_track_count = tracks.len();
+        self.last_track_count = render_tracks.len();
         self.total_diff_cells += diffs.len();
         self.frame_index += 1;
 
@@ -1064,5 +1117,63 @@ mod tests {
         assert_eq!(pipeline.gen_manager.total_submitted(), 2);
         assert_eq!(pipeline.gen_manager.total_succeeded(), 2);
         assert!(pipeline.gpu_diff_bytes_ratio() < 0.25);
+    }
+
+    #[tokio::test]
+    async fn closeup_track_stays_rendered_during_brief_detection_dropout() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let (cfg, catalog) = load_app_config(
+            &root.join("config/default.toml"),
+            &root.join("config/themes.toml"),
+            Some("isekai-fantasy"),
+        )
+        .unwrap();
+
+        let mut src = SyntheticFrameSource::default_demo(320, 240);
+        // Frame 0..4 は近距離の大きな bbox (面積 0.72)、Frame 5..14 は検出欠損（顔が近づきすぎた想定）
+        let closeup_bbox = asciikai_core::BoundingBox::new(0.10, 0.05, 0.80, 0.90);
+        let mut scripted_frames = Vec::new();
+        for _ in 0..5 {
+            scripted_frames.push(vec![asciikai_core::Detection {
+                bbox: closeup_bbox,
+                confidence: 0.88,
+                pose: None,
+            }]);
+        }
+        for _ in 0..10 {
+            scripted_frames.push(vec![]);
+        }
+        let mut detector = asciikai_vision::ScriptedDetector::new(scripted_frames);
+        let mut extractor = DeterministicFeatureExtractor::new(false);
+        let mut store = ResilientPersonStore::in_memory();
+        let client = Arc::new(SyntheticTachieClient::new(
+            cfg.generation.clone(),
+            Duration::ZERO,
+        ));
+
+        let mut pipeline = LivePipeline::new(PipelineInit {
+            cfg,
+            catalog,
+            config_path: root.join("config/default.toml"),
+            themes_path: root.join("config/themes.toml"),
+            source: &mut src,
+            detector: &mut detector,
+            extractor: &mut extractor,
+            store: &mut store,
+            tachie_client: client,
+            redis_degraded: true,
+            debug_overlay: false,
+        });
+
+        for frame_i in 0..15 {
+            let _ = pipeline.step().unwrap();
+            if frame_i >= 2 {
+                assert_eq!(
+                    pipeline.last_track_count, 1,
+                    "close-up person should stay rendered on dropout frame {frame_i}"
+                );
+            }
+            tokio::task::yield_now().await;
+        }
     }
 }

@@ -247,6 +247,8 @@ pub struct YoloOnnxDetector {
     session: Session,
     config: DetectionConfig,
     input_size: u32,
+    /// ByteTrack Stage 2 救済用に検出器から出力する最小信頼度。
+    emit_min_confidence: f32,
 }
 
 impl YoloOnnxDetector {
@@ -269,16 +271,24 @@ impl YoloOnnxDetector {
                 ))
             })?;
 
+        let emit_min_confidence = config.min_confidence;
         Ok(Self {
             session,
             config,
             input_size: DEFAULT_YOLO_INPUT_SIZE,
+            emit_min_confidence,
         })
     }
 
     /// モデル入力サイズを変更する（例: 320 / 640）。
     pub fn with_input_size(mut self, input_size: u32) -> Self {
         self.input_size = input_size.max(64);
+        self
+    }
+
+    /// ByteTrack の Stage 2（低信頼度救済）へ候補を渡すための最小出力信頼度を設定する。
+    pub fn with_emit_min_confidence(mut self, min_conf: f32) -> Self {
+        self.emit_min_confidence = min_conf.clamp(0.05, self.config.min_confidence);
         self
     }
 }
@@ -303,13 +313,15 @@ impl PersonDetector for YoloOnnxDetector {
             .map_err(|e| CoreError::Vision(format!("failed to extract f32 output tensor: {e}")))?;
 
         let shape: Vec<usize> = raw_shape.iter().map(|&d| d as usize).collect();
+        // 低信頼度候補も含めるため、トラッカーへ渡す候補枠は max_persons * 2 まで保持する
+        let candidate_cap = (self.config.max_persons * 2).max(self.config.max_persons);
         decode_yolo_person_detections(
             &shape,
             raw_data,
             letterbox,
-            self.config.min_confidence,
+            self.emit_min_confidence,
             self.config.nms_iou_threshold,
-            self.config.max_persons,
+            candidate_cap,
         )
     }
 }
@@ -465,14 +477,68 @@ pub fn extract_sprite_rest_pose(
     };
 
     // 3. 検出できた高信頼度キーポイントをトリミング済みローカル [0..1] 空間へ写像
+    //    アニメ立ち絵への片側誤検出で目・肩ラインが斜めにならないよう、左右対称ペアを検証・水平化する。
+    let map_kp = |k: Keypoint2D| -> Keypoint2D {
+        let lx = ((k.x - tx0) / tw).clamp(0.0, 1.0);
+        let ly = ((k.y - ty0) / th).clamp(0.0, 1.0);
+        Keypoint2D::new(lx, ly, k.confidence)
+    };
+    let min_rest_conf = 0.45_f32;
     let mut out = fallback.keypoints;
-    for (i, kp) in pose.keypoints.iter().enumerate() {
-        if kp.confidence >= 0.35 {
-            let lx = ((kp.x - tx0) / tw).clamp(0.0, 1.0);
-            let ly = ((kp.y - ty0) / th).clamp(0.0, 1.0);
-            out[i] = Keypoint2D::new(lx, ly, kp.confidence);
+
+    // 鼻（単独点）
+    let nose_raw = pose.keypoints[asciikai_core::kp::NOSE];
+    if nose_raw.confidence >= min_rest_conf {
+        out[asciikai_core::kp::NOSE] = map_kp(nose_raw);
+    }
+
+    // 左右対称ペア（目・耳・肩・腰）は両方高信頼度・左右順序正常・ほぼ水平な場合のみ採用し y を水平平均化
+    for (left_idx, right_idx) in [
+        (asciikai_core::kp::LEFT_EYE, asciikai_core::kp::RIGHT_EYE),
+        (asciikai_core::kp::LEFT_EAR, asciikai_core::kp::RIGHT_EAR),
+        (
+            asciikai_core::kp::LEFT_SHOULDER,
+            asciikai_core::kp::RIGHT_SHOULDER,
+        ),
+        (asciikai_core::kp::LEFT_HIP, asciikai_core::kp::RIGHT_HIP),
+    ] {
+        let l_raw = pose.keypoints[left_idx];
+        let r_raw = pose.keypoints[right_idx];
+        if l_raw.confidence >= min_rest_conf && r_raw.confidence >= min_rest_conf {
+            let l = map_kp(l_raw);
+            let r = map_kp(r_raw);
+            if l.x > r.x + 0.02 && (l.y - r.y).abs() <= 0.08 {
+                let mid_y = (l.y + r.y) * 0.5;
+                out[left_idx] = Keypoint2D::new(l.x, mid_y, l.confidence);
+                out[right_idx] = Keypoint2D::new(r.x, mid_y, r.confidence);
+            }
         }
     }
+
+    // 四肢の肘・手首・膝・足首
+    for idx in [
+        asciikai_core::kp::LEFT_ELBOW,
+        asciikai_core::kp::RIGHT_ELBOW,
+        asciikai_core::kp::LEFT_WRIST,
+        asciikai_core::kp::RIGHT_WRIST,
+        asciikai_core::kp::LEFT_KNEE,
+        asciikai_core::kp::RIGHT_KNEE,
+        asciikai_core::kp::LEFT_ANKLE,
+        asciikai_core::kp::RIGHT_ANKLE,
+    ] {
+        let k = pose.keypoints[idx];
+        if k.confidence >= min_rest_conf {
+            out[idx] = map_kp(k);
+        }
+    }
+
+    // 鼻が肩より下に来るなどの上下逆転・破綻を検出した場合は安全にテンプレートへフォールバック
+    let shoulder_y =
+        (out[asciikai_core::kp::LEFT_SHOULDER].y + out[asciikai_core::kp::RIGHT_SHOULDER].y) * 0.5;
+    if out[asciikai_core::kp::NOSE].y >= shoulder_y - 0.04 {
+        return fallback;
+    }
+
     PersonPose { keypoints: out }
 }
 
@@ -656,6 +722,8 @@ mod tests {
         };
         // 元画像座標 (0.50, 0.26) → トリミング空間 ((0.50-0.20)/0.60, (0.26-0.10)/0.80) = (0.50, 0.20)
         pose.keypoints[asciikai_core::kp::NOSE] = Keypoint2D::new(0.50, 0.26, 0.95);
+        // 片目だけ高信頼度で検出されても、対称ペアが揃わないため傾いた目ラインにはならない
+        pose.keypoints[asciikai_core::kp::LEFT_EYE] = Keypoint2D::new(0.54, 0.30, 0.90);
         // 低信頼度キーポイントは default_a_pose_local で補完される
         pose.keypoints[asciikai_core::kp::LEFT_ANKLE] = Keypoint2D::new(0.1, 0.1, 0.05);
 
@@ -669,6 +737,10 @@ mod tests {
         let nose = rest.keypoints[asciikai_core::kp::NOSE];
         assert!((nose.x - 0.50).abs() < 0.02);
         assert!((nose.y - 0.20).abs() < 0.02);
+        // 左右の目は水平を保つこと
+        let le = rest.keypoints[asciikai_core::kp::LEFT_EYE];
+        let re = rest.keypoints[asciikai_core::kp::RIGHT_EYE];
+        assert!((le.y - re.y).abs() < 1e-4);
         let fallback_ankle =
             PersonPose::default_a_pose_local().keypoints[asciikai_core::kp::LEFT_ANKLE];
         assert!((rest.keypoints[asciikai_core::kp::LEFT_ANKLE].y - fallback_ankle.y).abs() < 1e-4);

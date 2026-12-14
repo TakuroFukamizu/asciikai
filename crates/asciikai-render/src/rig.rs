@@ -1,15 +1,19 @@
 //! 純粋 Rust による 2D 骨格リグおよび逆 Linear Blend Skinning (LBS) 変形モジュール。
 //!
-//! 立ち絵の基準骨格 (`rest_pose`) とカメラから得たリアルタイム骨格 (`live_pose`) の
-//! 各ボーン角度差（Forward Kinematics）を算出し、各ピクセルをポーズ済み空間から
-//! 基準空間へ逆写像することで、頭部・体幹・両腕・両脚をリアルタイムに同期描画する。
+//! - 頭部（顔・髪）は首ピボット周りの **剛体回転（Rigid Head）** として保護し、
+//!   体幹・肩・腕ボーンからの引きつりや等身差による歪みを完全に排除する。
+//! - 体幹・両腕・両脚は立ち絵の基準骨格 (`rest_pose`) とカメラのリアルタイム骨格 (`live_pose`) の
+//!   関節角度差（Forward Kinematics）から 9 ボーンの逆 LBS を算出し、滑らかに追従させる。
 
 use std::f32::consts::{PI, TAU};
 
 use asciikai_core::{PersonPose, kp};
 
-/// 2D リグが扱うボーン総数（体幹・頭・左右上腕/前腕・左右大腿/下腿）。
+/// 2D リグが扱う総ボーン数（頭 1 + 体幹 1 + 左右上腕/前腕 4 + 左右大腿/下腿 4）。
 pub const BONE_COUNT: usize = 10;
+
+/// 体幹・四肢の逆 LBS に用いる非頭部ボーン数。
+const BODY_BONE_COUNT: usize = BONE_COUNT - 1;
 
 /// リアルタイム骨格キーポイントを採用する最小信頼度。
 const MIN_KP_CONF: f32 = 0.30;
@@ -69,14 +73,19 @@ struct RigBone {
     strength: f32,
 }
 
-/// 10 ボーン構成の 2D ポーズリグ。
+/// 10 ボーン構成の 2D ポーズリグ（剛体頭部保護＋体幹・四肢逆 LBS）。
 ///
 /// すべての回転・距離計算は立ち絵の縦横比 `aspect = trim_w / trim_h` を補正した
 /// 等方 2D 空間 `(u * aspect, v)` で行うため、回転時にシアー歪みが生じない。
 #[derive(Debug, Clone)]
 pub struct PoseRig2D {
     aspect: f32,
-    bones: [RigBone; BONE_COUNT],
+    /// 基準空間（等方座標）における首ピボット位置（頭部剛体マスクの基準線）。
+    rest_neck: [f32; 2],
+    /// 頭部専用の剛体ボーン。
+    head_bone: RigBone,
+    /// 体幹・両腕・両脚の 9 ボーン（逆 LBS 対象）。
+    body_bones: [RigBone; BODY_BONE_COUNT],
 }
 
 impl PoseRig2D {
@@ -116,12 +125,11 @@ impl PoseRig2D {
             live_local.get(idx, MIN_KP_CONF).map(|(x, y)| to_iso(x, y))
         };
 
-        // 2. 体幹（Torso）: 肩中点・腰中点から傾きと自然な呼吸オフセットを算出
+        // 2. 体幹（Torso）: 実写とアニメ等身差による不要な並進ズレを入れず、
+        //    純粋な傾き（垂直・水平基準）と全体に均一な微小呼吸のみ適用する。
         let live_shoulder_mid = match (live_kp(kp::LEFT_SHOULDER), live_kp(kp::RIGHT_SHOULDER)) {
             (Some(l), Some(r)) => Some(mid(l, r)),
-            (Some(l), None) => Some(add(l, sub(rest_shoulder_mid, rest_ls))),
-            (None, Some(r)) => Some(add(r, sub(rest_shoulder_mid, rest_rs))),
-            (None, None) => None,
+            _ => None,
         };
         let live_hip_mid = match (live_kp(kp::LEFT_HIP), live_kp(kp::RIGHT_HIP)) {
             (Some(l), Some(r)) => Some(mid(l, r)),
@@ -130,82 +138,49 @@ impl PoseRig2D {
 
         let torso_angle = match (live_shoulder_mid, live_hip_mid) {
             (Some(ls_m), Some(lh_m)) => {
-                angle_delta(sub(rest_shoulder_mid, rest_hip_mid), sub(ls_m, lh_m))
+                // 上向きベクトル (0, -1) からの傾き角
+                angle_delta([0.0, -1.0], sub(ls_m, lh_m))
                     .unwrap_or(0.0)
-                    .clamp(-0.48, 0.48)
+                    .clamp(-0.35, 0.35)
             }
-            (Some(_), None) => {
-                // 腰が画面外（デスク上の上半身撮影）のときは左右肩ラインの傾きから体幹傾きを推定
-                match (live_kp(kp::LEFT_SHOULDER), live_kp(kp::RIGHT_SHOULDER)) {
-                    (Some(l), Some(r)) => angle_delta(sub(rest_ls, rest_rs), sub(l, r))
-                        .unwrap_or(0.0)
-                        .clamp(-0.35, 0.35),
-                    _ => 0.0,
-                }
-            }
-            _ => 0.0,
+            _ => match (live_kp(kp::LEFT_SHOULDER), live_kp(kp::RIGHT_SHOULDER)) {
+                (Some(l), Some(r)) => horizontal_roll_angle(l, r)
+                    .unwrap_or(0.0)
+                    .clamp(-0.28, 0.28),
+                _ => 0.0,
+            },
         };
 
-        // 肩中点の横・縦スウェイを控えめに追従（過度なワープを防止）
-        let raw_shift = live_shoulder_mid
-            .map(|ls_m| sub(ls_m, rest_shoulder_mid))
-            .unwrap_or([0.0, 0.0]);
         let breathe_y = if frame_index > 0 {
-            (frame_index as f32 * 0.07).sin() * 0.004
+            (frame_index as f32 * 0.07).sin() * 0.003
         } else {
             0.0
         };
-        let clamped_shift = [
-            raw_shift[0].clamp(-0.14 * aspect, 0.14 * aspect),
-            (raw_shift[1] * 0.6).clamp(-0.10, 0.10) + breathe_y,
-        ];
-        let posed_shoulder_mid = add(rest_shoulder_mid, clamped_shift);
-        let torso_xform =
-            Rigid2D::from_pivot_rotation(rest_shoulder_mid, posed_shoulder_mid, torso_angle);
-        let posed_hip_mid = torso_xform.apply(rest_hip_mid);
+        let posed_hip_mid = add(rest_hip_mid, [0.0, breathe_y]);
+        let torso_xform = Rigid2D::from_pivot_rotation(rest_hip_mid, posed_hip_mid, torso_angle);
+        let posed_shoulder_mid = torso_xform.apply(rest_shoulder_mid);
 
-        // 3. 頭部（Head）: 首をピボットに目・耳ラインと鼻ベクトルからロール角・微小並進を算出
-        let rest_neck = lerp(rest_shoulder_mid, rest_nose, 0.28);
-        let rest_head_tip = add(rest_neck, scale(sub(rest_nose, rest_neck), 1.85));
+        // 3. 頭部（Head）: 正面水平基準で目ライン（フォールバック: 耳ライン）から純粋なロール角を算出。
+        //    首の付け根をピボットに完全剛体として回転させ、等身差による並進ズレは一切加えない。
+        let rest_neck = lerp(rest_shoulder_mid, rest_nose, 0.22);
+        let rest_head_tip = [rest_neck[0], (rest_neck[1] - 0.34).min(0.02)];
 
-        let eye_roll = match (live_kp(kp::LEFT_EYE), live_kp(kp::RIGHT_EYE)) {
-            (Some(le), Some(re)) => angle_delta(
-                sub(rest_kp(kp::LEFT_EYE), rest_kp(kp::RIGHT_EYE)),
-                sub(le, re),
-            ),
+        let raw_head_roll = match (live_kp(kp::LEFT_EYE), live_kp(kp::RIGHT_EYE)) {
+            (Some(le), Some(re)) => horizontal_roll_angle(le, re),
             _ => match (live_kp(kp::LEFT_EAR), live_kp(kp::RIGHT_EAR)) {
-                (Some(la), Some(ra)) => angle_delta(
-                    sub(rest_kp(kp::LEFT_EAR), rest_kp(kp::RIGHT_EAR)),
-                    sub(la, ra),
-                ),
+                (Some(la), Some(ra)) => horizontal_roll_angle(la, ra),
                 _ => None,
             },
         };
-        let neck_nose_roll = match (live_kp(kp::NOSE), live_shoulder_mid) {
-            (Some(n), Some(sm)) => angle_delta(sub(rest_nose, rest_shoulder_mid), sub(n, sm)),
-            _ => None,
-        };
-        let head_angle = match (eye_roll, neck_nose_roll) {
-            (Some(er), Some(nr)) => (er * 0.72 + nr * 0.28).clamp(-0.78, 0.78),
-            (Some(er), None) => er.clamp(-0.78, 0.78),
-            (None, Some(nr)) => nr.clamp(-0.78, 0.78),
-            (None, None) => torso_angle,
+        let head_angle = match raw_head_roll {
+            Some(roll) => {
+                let rel = wrap_angle(roll - torso_angle).clamp(-0.55, 0.55);
+                (torso_angle + rel).clamp(-0.68, 0.68)
+            }
+            None => torso_angle,
         };
 
-        let base_posed_neck = torso_xform.apply(rest_neck);
-        let head_nudge = if let Some(ln) = live_kp(kp::NOSE) {
-            let expected_nose =
-                Rigid2D::from_pivot_rotation(rest_neck, base_posed_neck, head_angle)
-                    .apply(rest_nose);
-            let diff = sub(ln, expected_nose);
-            [
-                (diff[0] * 0.45).clamp(-0.06 * aspect, 0.06 * aspect),
-                (diff[1] * 0.45).clamp(-0.05, 0.05),
-            ]
-        } else {
-            [0.0, 0.0]
-        };
-        let posed_neck = add(base_posed_neck, head_nudge);
+        let posed_neck = torso_xform.apply(rest_neck);
         let head_xform = Rigid2D::from_pivot_rotation(rest_neck, posed_neck, head_angle);
         let posed_head_tip = head_xform.apply(rest_head_tip);
 
@@ -221,8 +196,8 @@ impl PoseRig2D {
             torso_angle,
             max_upper_rad: 2.85,
             max_rel_lower_rad: 2.65,
-            softness_upper: 0.050,
-            softness_lower: 0.045,
+            softness_upper: 0.045,
+            softness_lower: 0.040,
         });
         let (r_upper, r_fore) = build_limb_chain(LimbChainInput {
             rest_a: rest_rs,
@@ -235,8 +210,8 @@ impl PoseRig2D {
             torso_angle,
             max_upper_rad: 2.85,
             max_rel_lower_rad: 2.65,
-            softness_upper: 0.050,
-            softness_lower: 0.045,
+            softness_upper: 0.045,
+            softness_lower: 0.040,
         });
         let (l_thigh, l_shin) = build_limb_chain(LimbChainInput {
             rest_a: rest_lh,
@@ -249,8 +224,8 @@ impl PoseRig2D {
             torso_angle,
             max_upper_rad: 1.40,
             max_rel_lower_rad: 2.10,
-            softness_upper: 0.060,
-            softness_lower: 0.055,
+            softness_upper: 0.058,
+            softness_lower: 0.052,
         });
         let (r_thigh, r_shin) = build_limb_chain(LimbChainInput {
             rest_a: rest_rh,
@@ -263,16 +238,16 @@ impl PoseRig2D {
             torso_angle,
             max_upper_rad: 1.40,
             max_rel_lower_rad: 2.10,
-            softness_upper: 0.060,
-            softness_lower: 0.055,
+            softness_upper: 0.058,
+            softness_lower: 0.052,
         });
 
         let torso_bone = RigBone {
             posed_start: posed_hip_mid,
             posed_end: posed_shoulder_mid,
             xform: torso_xform,
-            softness: 0.090,
-            strength: 1.45,
+            softness: 0.085,
+            strength: 1.65,
         };
         let head_bone = RigBone {
             posed_start: posed_neck,
@@ -284,9 +259,10 @@ impl PoseRig2D {
 
         Self {
             aspect,
-            bones: [
-                torso_bone, head_bone, l_upper, l_fore, r_upper, r_fore, l_thigh, l_shin, r_thigh,
-                r_shin,
+            rest_neck,
+            head_bone,
+            body_bones: [
+                torso_bone, l_upper, l_fore, r_upper, r_fore, l_thigh, l_shin, r_thigh, r_shin,
             ],
         }
     }
@@ -302,7 +278,7 @@ impl PoseRig2D {
 
         let pad_u = 0.16_f32;
         let pad_v = 0.12_f32;
-        for bone in &self.bones {
+        for bone in std::iter::once(&self.head_bone).chain(self.body_bones.iter()) {
             for pt in [bone.posed_start, bone.posed_end] {
                 let u = pt[0] / self.aspect;
                 let v = pt[1];
@@ -317,15 +293,33 @@ impl PoseRig2D {
 
     /// ポーズ済みローカル UV `(u, v)` に対応する基準立ち絵上のサンプリング UV `(src_u, src_v)` を求める。
     ///
-    /// 各ボーン線分からの距離に基づく 4 乗減衰逆距離重みで滑らかに逆 LBS 合成する。
+    /// - 頭部領域（首ピボットより上で頭幅内）は `head_bone` のみで 100% 剛体逆変換し、顔の歪みを防ぐ。
+    /// - 首元のごく狭い帯域で体幹・四肢の 9 ボーン逆 LBS へ滑らかに接続する。
     #[inline]
     pub fn inverse_skin(&self, u: f32, v: f32) -> (f32, f32) {
         let p = [u * self.aspect, v];
+        let p_head = self.head_bone.xform.apply_inverse(p);
+
+        // 基準空間で首より上かつ頭部の横幅内なら剛体マスク = 1.0（顔・髪を完全に保護）
+        // 頭部外側の余白（|u - 0.5| >= 0.34）では 0.0 となり、横に挙げた腕を妨げない
+        let y_factor = smoothstep(
+            self.rest_neck[1] + 0.020,
+            self.rest_neck[1] - 0.015,
+            p_head[1],
+        );
+        let x_dist = (p_head[0] - self.rest_neck[0]).abs();
+        let x_factor = smoothstep(0.34 * self.aspect, 0.26 * self.aspect, x_dist);
+        let head_mask = y_factor * x_factor;
+
+        if head_mask >= 0.999 {
+            return (p_head[0] / self.aspect, p_head[1]);
+        }
+
         let mut sum_x = 0.0_f32;
         let mut sum_y = 0.0_f32;
         let mut sum_w = 0.0_f32;
 
-        for bone in &self.bones {
+        for bone in &self.body_bones {
             let d2 = dist_sq_to_segment(p, bone.posed_start, bone.posed_end);
             let denom = d2 + bone.softness * bone.softness;
             let w = bone.strength / (denom * denom);
@@ -335,11 +329,15 @@ impl PoseRig2D {
             sum_w += w;
         }
 
-        if sum_w <= f32::EPSILON {
-            return (u, v);
-        }
-        let inv_w = 1.0 / sum_w;
-        ((sum_x * inv_w) / self.aspect, sum_y * inv_w)
+        let p_body = if sum_w <= f32::EPSILON {
+            p
+        } else {
+            let inv_w = 1.0 / sum_w;
+            [sum_x * inv_w, sum_y * inv_w]
+        };
+
+        let blended = lerp(p_body, p_head, head_mask);
+        (blended[0] / self.aspect, blended[1])
     }
 }
 
@@ -400,6 +398,31 @@ fn build_limb_chain(input: LimbChainInput) -> (RigBone, RigBone) {
     (upper_bone, lower_bone)
 }
 
+/// 左右ペア点 `(left, right)` の水平からのロール角を算出する。
+///
+/// カメラの鏡像反転有無によらず常に画面左→右ベクトルとして正規化するため、
+/// 180° 反転バグを起こさず視覚的な傾き角をそのまま得られる。
+fn horizontal_roll_angle(a: [f32; 2], b: [f32; 2]) -> Option<f32> {
+    let mut v = sub(a, b);
+    if v[0] < 0.0 {
+        v = [-v[0], -v[1]];
+    }
+    if v[0] * v[0] + v[1] * v[1] < 1e-6 {
+        return None;
+    }
+    Some(v[1].atan2(v[0]))
+}
+
+#[inline]
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let denom = edge1 - edge0;
+    if denom.abs() <= f32::EPSILON {
+        return if x >= edge1 { 1.0 } else { 0.0 };
+    }
+    let t = ((x - edge0) / denom).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
 #[inline]
 fn add(a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
     [a[0] + b[0], a[1] + b[1]]
@@ -408,11 +431,6 @@ fn add(a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
 #[inline]
 fn sub(a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
     [a[0] - b[0], a[1] - b[1]]
-}
-
-#[inline]
-fn scale(a: [f32; 2], s: f32) -> [f32; 2] {
-    [a[0] * s, a[1] * s]
 }
 
 #[inline]
@@ -481,7 +499,72 @@ mod tests {
     }
 
     #[test]
-    fn raising_left_arm_maps_raised_cells_back_to_rest_arm() {
+    fn head_pixels_transform_as_pure_rigid_body_without_distortion() {
+        let rest = PersonPose::default_a_pose_local();
+        let mut live = rest;
+        // 頭を 22° 傾ける（体幹は直立のまま）
+        let theta = 22.0_f32.to_radians();
+        let dx = 0.08 * theta.cos();
+        let dy = 0.08 * theta.sin();
+        live.keypoints[kp::LEFT_EYE] = Keypoint2D::new(0.50 + dx, 0.18 + dy, 0.95);
+        live.keypoints[kp::RIGHT_EYE] = Keypoint2D::new(0.50 - dx, 0.18 - dy, 0.95);
+
+        let aspect = 0.55;
+        let rig = PoseRig2D::from_poses(&rest, &live, aspect, 0);
+
+        // 顔上の 4 点（額・左目・右目・顎）の相互距離が剛体変換として厳密に保たれること
+        let posed_pts = [
+            rig.head_bone.xform.apply([0.50 * aspect, 0.10]),
+            rig.head_bone.xform.apply([0.42 * aspect, 0.18]),
+            rig.head_bone.xform.apply([0.58 * aspect, 0.18]),
+            rig.head_bone.xform.apply([0.50 * aspect, 0.27]),
+        ];
+        let rest_pts: Vec<[f32; 2]> = posed_pts
+            .iter()
+            .map(|p| {
+                let (su, sv) = rig.inverse_skin(p[0] / aspect, p[1]);
+                [su * aspect, sv]
+            })
+            .collect();
+
+        let orig = [
+            [0.50 * aspect, 0.10],
+            [0.42 * aspect, 0.18],
+            [0.58 * aspect, 0.18],
+            [0.50 * aspect, 0.27],
+        ];
+        for (a, b) in rest_pts.iter().zip(orig.iter()) {
+            let err = ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt();
+            assert!(
+                err < 1e-4,
+                "face pixel distorted by {err:.6} (expected rigid head)"
+            );
+        }
+    }
+
+    #[test]
+    fn proportion_mismatch_while_facing_forward_causes_zero_face_distortion() {
+        let rest = PersonPose::default_a_pose_local();
+        // 実写の 7.5 頭身プロポーション（正面直立・鼻や肩の縦位置がアニメ立ち絵と大きく異なる）
+        let mut human_live = rest;
+        human_live.keypoints[kp::NOSE] = Keypoint2D::new(0.50, 0.08, 0.95);
+        human_live.keypoints[kp::LEFT_EYE] = Keypoint2D::new(0.54, 0.06, 0.95);
+        human_live.keypoints[kp::RIGHT_EYE] = Keypoint2D::new(0.46, 0.06, 0.95);
+        human_live.keypoints[kp::LEFT_SHOULDER] = Keypoint2D::new(0.68, 0.18, 0.95);
+        human_live.keypoints[kp::RIGHT_SHOULDER] = Keypoint2D::new(0.32, 0.18, 0.95);
+
+        let rig = PoseRig2D::from_poses(&rest, &human_live, 0.55, 0);
+        for (u, v) in [(0.50, 0.14), (0.44, 0.20), (0.56, 0.20), (0.50, 0.28)] {
+            let (su, sv) = rig.inverse_skin(u, v);
+            assert!(
+                (su - u).abs() < 1e-4 && (sv - v).abs() < 1e-4,
+                "facing forward should not warp face at ({u},{v}), got ({su},{sv})"
+            );
+        }
+    }
+
+    #[test]
+    fn raising_left_arm_maps_raised_cells_back_to_rest_arm_without_warping_face() {
         let rest = PersonPose::default_a_pose_local();
         let mut live = rest;
         // 左腕（画面右側）を肩の真横〜斜め上へ挙げる
@@ -492,14 +575,18 @@ mod tests {
         let rig = PoseRig2D::from_poses(&rest, &live, 0.60, 0);
 
         // 挙げた左前腕の中点付近を逆変換すると、基準ポーズの左前腕（画面右・下側）へ戻る
-        let (su, sv) = rig.inverse_skin(ls.x + 0.18, ls.y - 0.12);
+        let (su, sv) = rig.inverse_skin(ls.x + 0.22, ls.y - 0.14);
         let rest_lw = rest.keypoints[kp::LEFT_WRIST];
         assert!(su > 0.65, "expected rest left arm side, got u={su}");
         assert!(
-            sv > ls.y && (sv - rest_lw.y).abs() < 0.18,
+            sv > ls.y && (sv - rest_lw.y).abs() < 0.20,
             "expected rest left arm v near {}, got v={sv}",
             rest_lw.y
         );
+
+        // 腕を大きく挙げても顔の中心は 1 ピクセルも歪まないこと
+        let (fu, fv) = rig.inverse_skin(0.50, 0.20);
+        assert!((fu - 0.50).abs() < 1e-4 && (fv - 0.20).abs() < 1e-4);
     }
 
     #[test]
