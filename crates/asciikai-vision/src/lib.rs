@@ -1,11 +1,20 @@
-//! `asciikai-vision` — 人物検出の優先度付け、短期追跡、マルチフレーム特徴平均化、位置・速度フィルタ。
-//!
-//! Phase 1〜2 で `nokhwa`（カメラ）・`ort`（YOLO/Face ONNX）・ByteTrack 本体を追加する。
-//! 現段階では外部モデル非依存で検証可能なコア計算ロジックと単体テストを提供する。
+//! `asciikai-vision` — カメラ取得・YOLO ONNX 人物検出・ByteTrack 短期追跡・ReID 特徴処理。
+
+pub mod camera;
+pub mod detector;
+pub mod tracker;
 
 use std::collections::VecDeque;
 
 use asciikai_core::{BoundingBox, Detection, Embedding, ReIdConfig};
+
+pub use camera::{ImageSequenceFrameSource, SyntheticActor, SyntheticFrameSource};
+pub use detector::{
+    COCO_PERSON_CLASS_ID, DEFAULT_YOLO_INPUT_SIZE, LetterboxInfo, ScriptedDetector,
+    SyntheticColorDetector, YoloOnnxDetector, apply_nms, decode_yolo_person_detections,
+    preprocess_yolo_letterbox,
+};
+pub use tracker::{ByteTracker, solve_linear_assignment};
 
 /// 検出結果を信頼度でフィルタし、手前優先（バウンディングボックス面積が大きい順）で最大 `max_persons` 人まで抽出する。
 pub fn select_foreground_persons(
@@ -195,7 +204,7 @@ mod tests {
             Detection {
                 bbox: BoundingBox::new(0.0, 0.0, 0.8, 0.8),
                 confidence: 0.2,
-            }, // 低信頼度
+            },
         ];
 
         let selected = select_foreground_persons(&detections, 0.5, 4);
@@ -227,7 +236,6 @@ mod tests {
         assert!((mean.0[0] - expected).abs() < 1e-5);
         assert!((mean.0[1] - expected).abs() < 1e-5);
 
-        // ウィンドウサイズ 2 を超えると古いサンプルが押し出される
         avg.push(Embedding(vec![0.0, 1.0]));
         let mean2 = avg.average().unwrap();
         assert!(mean2.0[0].abs() < 1e-5);

@@ -189,6 +189,7 @@ mod tests {
                 width: 4,
                 height: 3,
             }],
+            ..RenderConfig::default()
         };
         let renderer = LiveAsciiRenderer::new(cfg);
         let sprite = solid_sprite([255, 255, 255, 255]);
@@ -209,6 +210,7 @@ mod tests {
             ascii_ramp: " .#".to_string(),
             alpha_threshold: 32,
             title_masks: vec![],
+            ..RenderConfig::default()
         };
         let renderer = LiveAsciiRenderer::new(cfg);
 
@@ -239,6 +241,7 @@ mod tests {
             ascii_ramp: " .#".to_string(),
             alpha_threshold: 32,
             title_masks: vec![],
+            ..RenderConfig::default()
         };
         let renderer = LiveAsciiRenderer::new(cfg);
         let bg = solid_sprite([255, 255, 255, 255]);

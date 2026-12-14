@@ -8,8 +8,24 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 
+[features]
+default = []
+# 実カメラ取得（macOS AVFoundation / Linux V4L2）。CI やヘッドレス環境ではデフォルト無効。
+camera-native = ["dep:nokhwa"]
+
 [dependencies]
 asciikai-core = { path = "../asciikai-core" }
+image = { workspace = true }
+ndarray = { workspace = true }
+nokhwa = { workspace = true, optional = true }
+ort = { workspace = true }
+tracing = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+nokhwa = { workspace = true, optional = true, features = ["input-avfoundation"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nokhwa = { workspace = true, optional = true, features = ["input-v4l"] }
 
 [lints]
 workspace = true
