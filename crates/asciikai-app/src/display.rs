@@ -521,7 +521,7 @@ where
                 return;
             }
             let mut attrs = Window::default_attributes()
-                .with_title("asciikai — Live-ASCII Media Art")
+                .with_title("asciikai")
                 .with_inner_size(LogicalSize::new(1280.0, 720.0));
             if self.fullscreen {
                 attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(None)));

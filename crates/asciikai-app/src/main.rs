@@ -1,4 +1,4 @@
-//! `asciikai-app` — Live-ASCII メディアアート作品のバイナリエントリポイント（Phase 5 全体統合版）。
+//! `asciikai-app` — `asciikai` のバイナリエントリポイント。
 //!
 //! カメラ / 画像 / 合成ソース → YOLO ONNX 検出 → ByteTrack 短期追跡 →
 //! 顔アライメント・選択的 embedding 平均化・Redis 耐障害 ReID → Nano Banana 3 非同期立ち絵生成 →
@@ -57,7 +57,11 @@ enum SourceKind {
 
 /// CLI 引数定義。
 #[derive(Debug, Parser)]
-#[command(name = "asciikai", version, about = "Live-ASCII interactive media art")]
+#[command(
+    name = "asciikai",
+    version,
+    about = "Real-time Live-ASCII avatar renderer"
+)]
 struct Cli {
     /// 設定ファイルパス。
     #[arg(long, default_value = "config/default.toml")]
@@ -647,10 +651,7 @@ impl<'a> LivePipeline<'a> {
         let rnd = self.metrics.summary(|t| t.render_ms);
         let tot = self.metrics.summary(|t| t.total_ms);
 
-        println!(
-            "asciikai v{} (Full Live-ASCII Media Art Pipeline)",
-            env!("CARGO_PKG_VERSION")
-        );
+        println!("asciikai v{}", env!("CARGO_PKG_VERSION"));
         println!(
             "  display        : {display:?} (fullscreen={fullscreen}, debug_overlay={})",
             self.debug_overlay
