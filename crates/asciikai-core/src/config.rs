@@ -352,15 +352,11 @@ impl Default for RenderConfig {
         Self {
             grid_width: 160,
             grid_height: 60,
-            ascii_ramp: " .:-=+*#%@".to_string(),
+            // 不透明ピクセルの暗部（黒髪・黒服・輪郭線）が空白抜けしないよう '.' から開始する
+            ascii_ramp: ".:-=+*#%@".to_string(),
             alpha_threshold: 32,
             color_mode: ColorMode::Rgb,
-            title_masks: vec![TitleMask {
-                x: 45,
-                y: 2,
-                width: 70,
-                height: 6,
-            }],
+            title_masks: vec![],
         }
     }
 }

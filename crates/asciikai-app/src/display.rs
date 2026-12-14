@@ -138,8 +138,10 @@ fn vs_main(
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let mask = textureSample(glyph_tex, glyph_sampler, in.uv).r;
-    let bg = vec3<f32>(0.031, 0.039, 0.059);
-    let rgb = mix(bg, in.color, mask);
+    // sRGB サーフェス向けに深い黒背景と正確な sRGB -> Linear 変換を適用する
+    let bg = vec3<f32>(0.002, 0.0025, 0.004);
+    let fg_linear = pow(in.color, vec3<f32>(2.2));
+    let rgb = mix(bg, fg_linear, mask);
     return vec4<f32>(rgb, 1.0);
 }
 "#;
@@ -463,9 +465,9 @@ impl WgpuState {
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.031,
-                            g: 0.039,
-                            b: 0.059,
+                            r: 0.002,
+                            g: 0.0025,
+                            b: 0.004,
                             a: 1.0,
                         }),
                         store: wgpu::StoreOp::Store,

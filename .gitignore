@@ -9,12 +9,12 @@
 .env.*.local
 
 # ONNX models & large binary assets (keep models/README.md)
-models/*.onnx
-models/*.ort
+*.onnx
+*.ort
+*.pt
+*.pth
+*.safetensors
 models/*.bin
-models/*.pt
-models/*.pth
-models/*.safetensors
 
 # Captured debug media / local cache
 tmp/

@@ -32,13 +32,26 @@ uvx --from ultralytics yolo export model=yolo11n.pt format=onnx imgsz=640
 mv yolo11n.onnx models/yolo_person.onnx
 ```
 
-### 3. `models/face_embedding.onnx` の用意（InsightFace）
+### 3. `models/face_embedding.onnx` の用意（InsightFace 公式 Releases）
 
-InsightFace の事前学習済みモデルパック（`buffalo_sc` の `w600k_mbf.onnx` または `buffalo_l` の `w600k_r50.onnx`）から顔認識 ONNX ファイルを展開し、`models/face_embedding.onnx` として配置します。
+InsightFace 公式 GitHub Releases (`v0.7`) からモデルパックをダウンロードし、顔 embedding モデル（ONNX）だけを取り出して `models/face_embedding.onnx` として配置します。
+
+**軽量版（まずは推奨・約 15MB: `buffalo_sc` / `w600k_mbf.onnx`）**:
 
 ```bash
-# 例: buffalo_l.zip を展開後
-cp /path/to/buffalo_l/w600k_r50.onnx models/face_embedding.onnx
+curl -L -o /tmp/buffalo_sc.zip https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_sc.zip
+unzip -p /tmp/buffalo_sc.zip w600k_mbf.onnx > models/face_embedding.onnx
+rm -f /tmp/buffalo_sc.zip
 ```
+
+**高精度版（約 289MB: `buffalo_l` / `w600k_r50.onnx`）**:
+
+```bash
+curl -L -o /tmp/buffalo_l.zip https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_l.zip
+unzip -p /tmp/buffalo_l.zip w600k_r50.onnx > models/face_embedding.onnx
+rm -f /tmp/buffalo_l.zip
+```
+
+> ※ InsightFace の事前学習済みモデルは公式リポジトリ（`deepinsight/insightface`）のライセンス条件（非商用研究用途等）を確認のうえご利用ください。
 
 > 注意: 毎フレーム重い ReID モデルを複数同時実行したり、高精度な 3D 骨格推定を毎フレーム実行する構成は設計方針上非推奨です（[docs/reid-design.md](../docs/reid-design.md) 参照）。

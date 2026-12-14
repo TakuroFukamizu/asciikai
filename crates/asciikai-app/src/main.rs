@@ -35,7 +35,10 @@ use display::{
     CellInstanceBuffer, DisplayMode, RuntimeCommand, present_terminal_frame, run_wgpu_window,
 };
 use metrics::{FrameTiming, MetricsCollector};
-use overlay::{DebugOverlayInfo, apply_debug_overlay};
+use overlay::{
+    DebugOverlayInfo, apply_api_error_banner, apply_debug_overlay, apply_generating_banner,
+    apply_person_generating_tag,
+};
 use tracing::{info, warn};
 
 /// 連続フレームエラーの自動復帰許容上限（展示運用時の瞬間カメラ抜け対策）。
@@ -237,6 +240,20 @@ fn now_epoch_ms() -> i64 {
         .unwrap_or(0)
 }
 
+fn summarize_api_error(raw: &str) -> String {
+    if raw.contains("limit: 0") || raw.contains("free_tier") {
+        "QUOTA=0/BILLING".to_string()
+    } else if raw.contains("401") || raw.contains("403") {
+        "AUTH".to_string()
+    } else if raw.contains("429") {
+        "RATE-LIMIT".to_string()
+    } else if raw.contains("400") {
+        "BAD-REQ".to_string()
+    } else {
+        "API-ERR".to_string()
+    }
+}
+
 /// 展示運用向けの全体統合パイプライン。
 struct LivePipeline<'a> {
     cfg: AppConfig,
@@ -295,7 +312,9 @@ impl<'a> LivePipeline<'a> {
             init.cfg.generation.max_concurrent_generations,
             init.cfg.generation.max_generations_per_session,
         );
-        let renderer = LiveAsciiRenderer::new(init.cfg.render.clone());
+        let renderer = LiveAsciiRenderer::new(init.cfg.render.clone())
+            .with_cell_aspect_ratio(0.67)
+            .with_background_theme(Some(init.cfg.generation.theme.key.clone()));
         let diff_tracker =
             AsciiDiffTracker::new(init.cfg.render.grid_width, init.cfg.render.grid_height);
         let gpu_mirror =
@@ -351,10 +370,14 @@ impl<'a> LivePipeline<'a> {
                     if let Err(err) = self.cfg.generation.apply_catalog(&self.catalog) {
                         warn!(error = %err, "failed to switch theme");
                     } else {
+                        let new_client = build_tachie_client(&self.cfg, Duration::from_millis(20));
+                        self.gen_manager.replace_client(new_client);
+                        self.renderer
+                            .set_background_theme(Some(self.cfg.generation.theme.key.clone()));
                         info!(
                             theme = %self.cfg.generation.theme.key,
                             display_name = %self.cfg.generation.theme.display_name,
-                            "theme switched live"
+                            "theme switched live (generation client & background updated)"
                         );
                     }
                 }
@@ -367,7 +390,9 @@ impl<'a> LivePipeline<'a> {
                     Some(current_theme.as_str()),
                 ) {
                     Ok((new_cfg, new_catalog)) => {
-                        self.renderer = LiveAsciiRenderer::new(new_cfg.render.clone());
+                        self.renderer = LiveAsciiRenderer::new(new_cfg.render.clone())
+                            .with_cell_aspect_ratio(0.67)
+                            .with_background_theme(Some(new_cfg.generation.theme.key.clone()));
                         self.cfg = new_cfg;
                         self.catalog = new_catalog;
                         info!("configuration hot-reloaded");
@@ -446,6 +471,8 @@ impl<'a> LivePipeline<'a> {
                     person_id,
                     score,
                     has_tachie,
+                    face_crop_jpeg,
+                    body_crop_jpeg,
                 } => {
                     self.reidentified_persons += 1;
                     self.tracker.assign_person_id(track_id, person_id.clone());
@@ -455,6 +482,18 @@ impl<'a> LivePipeline<'a> {
                         && let Err(err) = self.gen_manager.hydrate_from_cache(&person_id, png)
                     {
                         warn!(person_id = person_id.as_str(), error = %err, "failed to hydrate cached PNG");
+                    } else if !has_tachie && let Some(face_crop_jpeg) = face_crop_jpeg {
+                        let status = self.gen_manager.submit_if_needed(GenerationInput {
+                            person_id: person_id.clone(),
+                            face_crop_jpeg,
+                            body_crop_jpeg,
+                        });
+                        info!(
+                            track_id = track_id.0,
+                            person_id = person_id.as_str(),
+                            gen_status = ?status,
+                            "reidentified person had no cached tachie; submitted generation"
+                        );
                     }
                     info!(
                         track_id = track_id.0,
@@ -476,13 +515,33 @@ impl<'a> LivePipeline<'a> {
         }
 
         let t_rnd = Instant::now();
-        let layers: Vec<RenderLayer<'_>> = tracks
+        // 生成待機中（または生成失敗時）は、幾何学シルエットではなくカメラ映像の本人クロップを
+        // リアルタイム Live-ASCII プレビューとして描画し、立ち絵完了と同時に透過立ち絵へ切り替える。
+        let live_crops: Vec<Option<asciikai_core::RgbaImage>> = tracks
             .iter()
             .map(|t| {
+                let has_ready = t
+                    .person_id
+                    .as_ref()
+                    .and_then(|pid| self.gen_manager.sprite_for(pid))
+                    .is_some();
+                if has_ready {
+                    None
+                } else {
+                    frame.crop_normalized(t.bbox).ok()
+                }
+            })
+            .collect();
+
+        let layers: Vec<RenderLayer<'_>> = tracks
+            .iter()
+            .zip(&live_crops)
+            .map(|(t, live_crop)| {
                 let sprite = t
                     .person_id
                     .as_ref()
-                    .and_then(|pid| self.gen_manager.sprite_for(pid));
+                    .and_then(|pid| self.gen_manager.sprite_for(pid))
+                    .or(live_crop.as_ref());
                 RenderLayer {
                     bbox: t.bbox,
                     sprite,
@@ -491,7 +550,42 @@ impl<'a> LivePipeline<'a> {
             .collect();
         let mut grid = self.renderer.render_frame(&layers, self.frame_index);
 
+        // Nano Banana 3 生成中（またはエラー発生時）は --debug-overlay の有無に関わらず画面に分かりやすく案内を表示
+        let in_flight = self.gen_manager.in_flight_count();
+        if in_flight > 0 {
+            apply_generating_banner(
+                &mut grid,
+                in_flight,
+                &self.cfg.generation.model,
+                &self.cfg.generation.theme.key,
+                self.frame_index,
+                &self.cfg.render.title_masks,
+            );
+            for track in &tracks {
+                if track
+                    .person_id
+                    .as_ref()
+                    .is_some_and(|pid| self.gen_manager.is_generating(pid))
+                {
+                    apply_person_generating_tag(
+                        &mut grid,
+                        track.bbox,
+                        self.frame_index,
+                        &self.cfg.render.title_masks,
+                    );
+                }
+            }
+        } else if let Some(err_msg) = self.gen_manager.last_error() {
+            apply_api_error_banner(
+                &mut grid,
+                err_msg,
+                &self.cfg.generation.model,
+                &self.cfg.render.title_masks,
+            );
+        }
+
         if self.debug_overlay {
+            let gen_error_hint = self.gen_manager.last_error().map(summarize_api_error);
             let hud = DebugOverlayInfo {
                 fps: self.metrics.effective_fps(),
                 active_persons: tracks.len(),
@@ -499,6 +593,8 @@ impl<'a> LivePipeline<'a> {
                 theme_key: self.cfg.generation.theme.key.clone(),
                 gen_succeeded: self.gen_manager.total_succeeded(),
                 gen_submitted: self.gen_manager.total_submitted(),
+                gen_failed: self.gen_manager.total_failed(),
+                gen_error_hint,
                 redis_degraded: self.redis_degraded,
                 diff_ratio: self.gpu_diff_bytes_ratio(),
             };
@@ -807,7 +903,7 @@ mod tests {
         assert_eq!(cfg.generation.theme.key, "cyberpunk-tokyo");
         assert_eq!(cfg.generation.theme.display_name, "サイバーパンク");
         assert!(catalog.themes.len() >= 4);
-        assert_eq!(cfg.render.title_masks.len(), 1);
+        assert_eq!(cfg.render.ascii_ramp, ".:-=+*#%@");
     }
 
     #[tokio::test]
@@ -819,6 +915,12 @@ mod tests {
             Some("isekai-fantasy"),
         )
         .unwrap();
+        cfg.render.title_masks = vec![asciikai_core::TitleMask {
+            x: 45,
+            y: 2,
+            width: 70,
+            height: 6,
+        }];
         cfg.reid.min_stable_frames = 3;
         cfg.reid.min_face_px = 16;
         cfg.tracking.max_lost_frames = 4;

@@ -2,6 +2,7 @@
 //!
 //! OS 依存・GPU 依存を持たないため、ネイティブ表示（`winit`/`wgpu`）と将来の Wasm 表示の双方で共有できる。
 
+pub mod background;
 pub mod glyphs;
 
 use std::fmt::Write;
@@ -10,6 +11,8 @@ use asciikai_core::traits::{AsciiRenderer, RenderLayer};
 use asciikai_core::{
     AsciiCell, AsciiGrid, BoundingBox, CellDiff, ColorMode, RenderConfig, RgbaImage,
 };
+
+pub use background::draw_theme_background;
 
 /// プレースホルダーアニメーションに用いる文字サイクル。
 const PLACEHOLDER_RAMP: [char; 4] = ['.', ':', '-', '='];
@@ -30,6 +33,8 @@ pub struct LiveAsciiRenderer {
     ramp: Vec<char>,
     /// 等幅フォントセルの縦横比補正（幅 / 高さ。標準 1:2 等幅フォントなら 0.5）。
     cell_aspect_ratio: f32,
+    /// 背景として描画するテーマキー（`None` の場合は黒背景のみ）。
+    background_theme: Option<String>,
 }
 
 impl LiveAsciiRenderer {
@@ -43,6 +48,7 @@ impl LiveAsciiRenderer {
             config,
             ramp,
             cell_aspect_ratio: 0.5,
+            background_theme: None,
         }
     }
 
@@ -50,6 +56,17 @@ impl LiveAsciiRenderer {
     pub fn with_cell_aspect_ratio(mut self, ratio: f32) -> Self {
         self.cell_aspect_ratio = ratio.clamp(0.25, 2.0);
         self
+    }
+
+    /// テーマ連動の Live-ASCII 背景を有効化する（例: `Some("isekai-fantasy".into())`）。
+    pub fn with_background_theme(mut self, theme_key: Option<String>) -> Self {
+        self.background_theme = theme_key;
+        self
+    }
+
+    /// 実行時に背景テーマのみを差し替える。
+    pub fn set_background_theme(&mut self, theme_key: Option<String>) {
+        self.background_theme = theme_key;
     }
 
     /// 現在の `RenderConfig` を参照する。
@@ -107,6 +124,17 @@ impl LiveAsciiRenderer {
     pub fn render_frame(&self, layers: &[RenderLayer<'_>], frame_index: u64) -> AsciiGrid {
         let mut grid = AsciiGrid::blank(self.config.grid_width, self.config.grid_height);
 
+        // テーマ連動背景を最背面に描画（透過 PNG の背後から透けて見え、TitleMask は回避）
+        if let Some(theme_key) = &self.background_theme {
+            draw_theme_background(
+                &mut grid,
+                theme_key,
+                frame_index,
+                &self.config.title_masks,
+                self.config.color_mode,
+            );
+        }
+
         // 奥から手前へ描画（Painter's Algorithm）: 面積の大きい手前の人物が上書きする
         let mut ordered: Vec<&RenderLayer<'_>> = layers.iter().collect();
         ordered.sort_by(|a, b| a.bbox.area().total_cmp(&b.bbox.area()));
@@ -140,6 +168,49 @@ impl LiveAsciiRenderer {
         }
     }
 
+    /// 透過 PNG 内の不透明コンテンツ外接矩形 `(x0, y0, width, height)` を高速に求める。
+    ///
+    /// 2K 画像でも 30fps を落とさないよう最大 ~128 サンプル刻みで走査し、余白でキャラが縮むのを防ぐ。
+    fn opaque_content_bounds(&self, sprite: &RgbaImage) -> Option<(u32, u32, u32, u32)> {
+        if sprite.width == 0 || sprite.height == 0 {
+            return None;
+        }
+        let step = (sprite.width.min(sprite.height) / 128).max(1);
+        let mut min_x = sprite.width;
+        let mut min_y = sprite.height;
+        let mut max_x = 0_u32;
+        let mut max_y = 0_u32;
+        let mut found = false;
+
+        let mut y = 0;
+        while y < sprite.height {
+            let mut x = 0;
+            while x < sprite.width {
+                if let Some([_, _, _, a]) = sprite.pixel(x, y)
+                    && a >= self.config.alpha_threshold
+                {
+                    found = true;
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                }
+                x += step;
+            }
+            y += step;
+        }
+
+        if !found {
+            return None;
+        }
+        let pad = step.saturating_sub(1);
+        let x0 = min_x.saturating_sub(pad);
+        let y0 = min_y.saturating_sub(pad);
+        let x1 = (max_x + pad + 1).min(sprite.width);
+        let y1 = (max_y + pad + 1).min(sprite.height);
+        Some((x0, y0, (x1 - x0).max(1), (y1 - y0).max(1)))
+    }
+
     fn draw_sprite(&self, grid: &mut AsciiGrid, bbox: BoundingBox, sprite: &RgbaImage) {
         if sprite.width == 0 || sprite.height == 0 {
             return;
@@ -147,25 +218,38 @@ impl LiveAsciiRenderer {
         let Some((x0, y0, x1, y1)) = self.grid_bounds(bbox) else {
             return;
         };
-
-        // スプライトのアスペクト比とセル縦横比を考慮し、立ち絵が横に引き伸ばされないよう中央フィット
-        let box_cols = (x1 - x0) as f32;
-        let box_rows = (y1 - y0) as f32;
-        let sprite_aspect = sprite.width as f32 / sprite.height as f32;
-        let visual_box_w = box_cols * self.cell_aspect_ratio;
-        let visual_box_h = box_rows;
-
-        let (fit_cols, fit_rows) = if visual_box_w / visual_box_h > sprite_aspect {
-            let target_cols =
-                (visual_box_h * sprite_aspect / self.cell_aspect_ratio).clamp(1.0, box_cols);
-            (target_cols, box_rows)
-        } else {
-            let target_rows = (visual_box_w / sprite_aspect).clamp(1.0, box_rows);
-            (box_cols, target_rows)
+        let Some((trim_x0, trim_y0, trim_w, trim_h)) = self.opaque_content_bounds(sprite) else {
+            return;
         };
 
-        let offset_col = (box_cols - fit_cols) * 0.5;
-        let offset_row = box_rows - fit_rows; // 足元揃え
+        let box_cols = (x1 - x0) as f32;
+        let box_rows = (y1 - y0) as f32;
+        let sprite_aspect = trim_w as f32 / trim_h as f32;
+        let visual_box_w = box_cols * self.cell_aspect_ratio;
+        let visual_box_h = box_rows;
+        let visual_box_aspect = visual_box_w / visual_box_h;
+
+        // 人物 bbox が画面下端に達し、かつ横幅比率が立ち絵より広い場合（肩から上・上半身のみ写っている状態）は、
+        // 全身を小さく押し込めず、頭頂部を bbox.y・横幅を bbox.width に合わせた実スケールで描画し、
+        // 下半身は画面下端で自然にクリップする。
+        let bottom_clipped = (bbox.y + bbox.height) >= 0.92;
+        let (fit_cols, fit_rows, offset_col, offset_row) =
+            if bottom_clipped && visual_box_aspect > sprite_aspect {
+                let target_rows = (visual_box_w / sprite_aspect).max(box_rows);
+                (box_cols, target_rows, 0.0_f32, 0.0_f32)
+            } else if visual_box_aspect > sprite_aspect {
+                let target_cols =
+                    (visual_box_h * sprite_aspect / self.cell_aspect_ratio).clamp(1.0, box_cols);
+                (
+                    target_cols,
+                    box_rows,
+                    (box_cols - target_cols) * 0.5,
+                    0.0_f32,
+                )
+            } else {
+                let target_rows = (visual_box_w / sprite_aspect).clamp(1.0, box_rows);
+                (box_cols, target_rows, 0.0_f32, box_rows - target_rows)
+            };
 
         for row in y0..y1 {
             let local_r = (row - y0) as f32 - offset_row;
@@ -173,7 +257,7 @@ impl LiveAsciiRenderer {
                 continue;
             }
             let v = (local_r + 0.5) / fit_rows;
-            let sy = ((v * sprite.height as f32).floor() as u32).min(sprite.height - 1);
+            let sy = trim_y0 + ((v * trim_h as f32).floor() as u32).min(trim_h - 1);
 
             for col in x0..x1 {
                 if self.is_masked_by_title(col, row) {
@@ -184,13 +268,15 @@ impl LiveAsciiRenderer {
                     continue;
                 }
                 let u = (local_c + 0.5) / fit_cols;
-                let sx = ((u * sprite.width as f32).floor() as u32).min(sprite.width - 1);
+                let sx = trim_x0 + ((u * trim_w as f32).floor() as u32).min(trim_w - 1);
 
                 if let Some([r, g, b, a]) = sprite.pixel(sx, sy)
                     && a >= self.config.alpha_threshold
                 {
                     let ch = self.map_luminance_to_char([r, g, b]);
-                    let color = self.map_color([r, g, b]);
+                    // 不透明ピクセルの極端な暗部（黒髪・黒輪郭）が背景黒に完全に溶けないよう最小視認下限を確保
+                    let lifted = [r.max(36), g.max(36), b.max(42)];
+                    let color = self.map_color(lifted);
                     grid.set(col, row, AsciiCell { ch, color });
                 }
             }
@@ -516,14 +602,54 @@ mod tests {
         let tc = tint.map_color([200, 200, 200]);
         assert!(tc[2] >= tc[1] && tc[1] >= tc[0]);
 
-        // 縦長立ち絵 (1:2) を広い横長枠 (20x10) に描いた際、左右に余白を残して縦横比を維持する
+        // 全身枠（画面下端に達していない 1.0 x 0.8）へ縦長立ち絵 (1:2) を描く際、左右に余白を残して縦横比を維持する
         let tall_sprite = solid_sprite(16, 32, [255, 255, 255, 255]);
         let grid = mono.render(&[RenderLayer {
-            bbox: BoundingBox::new(0.0, 0.0, 1.0, 1.0),
+            bbox: BoundingBox::new(0.0, 0.0, 1.0, 0.8),
             sprite: Some(&tall_sprite),
         }]);
-        assert_eq!(grid.get(0, 5), Some(AsciiCell::BLANK));
-        assert_ne!(grid.get(10, 5), Some(AsciiCell::BLANK));
+        assert_eq!(grid.get(0, 4), Some(AsciiCell::BLANK));
+        assert_ne!(grid.get(10, 4), Some(AsciiCell::BLANK));
+    }
+
+    #[test]
+    fn transparent_margins_are_trimmed_and_bottom_clipped_upper_body_matches_real_scale() {
+        let cfg = RenderConfig {
+            grid_width: 40,
+            grid_height: 20,
+            ascii_ramp: ".:#".to_string(),
+            title_masks: vec![],
+            ..RenderConfig::default()
+        };
+        let renderer = LiveAsciiRenderer::new(cfg).with_cell_aspect_ratio(0.5);
+
+        // 上半分が赤（頭・肩）、下半分が青（脚・ブーツ）、周囲に広い透過余白を持つ立ち絵 (40x80)
+        let mut pixels = vec![0_u8; 40 * 80 * 4];
+        for y in 20..60_u32 {
+            for x in 10..30_u32 {
+                let idx = ((y * 40 + x) * 4) as usize;
+                if y < 40 {
+                    pixels[idx..idx + 4].copy_from_slice(&[240, 80, 80, 255]); // 頭・肩（赤）
+                } else {
+                    pixels[idx..idx + 4].copy_from_slice(&[80, 100, 240, 255]); // 脚（青）
+                }
+            }
+        }
+        let sprite = RgbaImage::new(40, 80, pixels).unwrap();
+
+        // 肩から上のみ画面下端で切れている bbox (x=0.20..0.80, y=0.50..1.00)
+        // box_cols=24, box_rows=10, visual_w=12 → fit_rows=24 (上半身 42% のみが画面内に描画)
+        let grid = renderer.render(&[RenderLayer {
+            bbox: BoundingBox::new(0.20, 0.50, 0.60, 0.50),
+            sprite: Some(&sprite),
+        }]);
+
+        // 頭頂部が bbox.y (= row 10) に揃い、横幅も bbox.width (= col 8..32) いっぱいに描画されること
+        assert_ne!(grid.get(8, 10), Some(AsciiCell::BLANK));
+        assert_ne!(grid.get(31, 10), Some(AsciiCell::BLANK));
+        // 上半身のみ表示され、最下行 (row 19) でも赤（上半身）側が表示され脚（青）に縮小されないこと
+        let bottom_center = grid.get(20, 19).unwrap();
+        assert!(bottom_center.color[0] > bottom_center.color[2]);
     }
 
     #[test]

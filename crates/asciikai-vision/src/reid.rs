@@ -24,6 +24,10 @@ pub enum ReIdEvent {
         score: f32,
         /// 既に立ち絵 PNG がキャッシュ済みか。
         has_tachie: bool,
+        /// 未生成（`has_tachie == false`）時の再生成用顔クロップ JPEG。
+        face_crop_jpeg: Option<Vec<u8>>,
+        /// 未生成時の再生成用全身クロップ JPEG（任意）。
+        body_crop_jpeg: Option<Vec<u8>>,
     },
     /// 新規個体として登録された（Phase 3 の Nano Banana 3 非同期生成トリガー）。
     NewPerson {
@@ -259,6 +263,17 @@ impl ReIdCoordinator {
             {
                 let pid = matched.person_id.clone();
                 let has_tachie = matched.tachie_png.is_some();
+                let (face_crop_jpeg, body_crop_jpeg) = if !has_tachie {
+                    let face_jpg = encode_rgba_to_jpeg(&aligned_face)?;
+                    let body_jpg = if self.include_body_crop {
+                        Some(encode_rgba_to_jpeg(&body_crop)?)
+                    } else {
+                        None
+                    };
+                    (Some(face_jpg), body_jpg)
+                } else {
+                    (None, None)
+                };
                 let updated = build_record(
                     pid.clone(),
                     face_avg,
@@ -276,6 +291,8 @@ impl ReIdCoordinator {
                     person_id: pid,
                     score,
                     has_tachie,
+                    face_crop_jpeg,
+                    body_crop_jpeg,
                 });
             } else {
                 // 新規個体登録 + 立ち絵生成用クロップ作成
