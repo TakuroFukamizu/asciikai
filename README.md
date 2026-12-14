@@ -8,54 +8,90 @@
 
 ## Get Started
 
-### 最短で動かしてみる（準備ゼロ・オフラインデモ）
+カメラ映像から YOLO 検出 → ByteTrack → 顔 ReID / Redis → Nano Banana 3 透過立ち絵生成 → Live-ASCII 表示までを通しで動かすための最短手順です。
 
-必要なものは **Rust ツールチェイン（`rustc >= 1.85`）のみ** です。
-Redis・Gemini API キー・ONNX モデル・カメラが未準備でも、自動でオフラインフォールバック（合成マルチ人物入力 ＋ InMemory ストア ＋ 合成立ち絵）に切り替わり、全パイプラインをすぐ確認できます。
+### 前提条件
+
+- **Rust**: `rustc >= 1.85`（Edition 2024 対応）
+- **Docker / Docker Compose**: ローカル Redis 起動用
+- **ONNX Runtime**: `libonnxruntime` 共有ライブラリ（macOS の場合は `brew install onnxruntime`）
+- **Gemini API キー**: Nano Banana 3 (`gemini-nano-banana-3`) 呼び出し用
+- **Web カメラ**: PC 内蔵または USB カメラ（macOS ではターミナルへのカメラ権限許可が必要）
+
+### 起動までの 5 ステップ
+
+#### 1. リポジトリを取得し、ONNX Runtime を導入する
 
 ```bash
-# 1. リポジトリを取得
 git clone https://github.com/TakuroFukamizu/asciikai.git
 cd asciikai
 
-# 2. ネイティブウィンドウ（winit/wgpu）で Live-ASCII を起動
-cargo run --release -p asciikai-app -- --display wgpu --frames 0 --debug-overlay
+# macOS の場合（Linux では libonnxruntime.so を導入）
+brew install onnxruntime
 ```
 
-> GUI のない SSH / ターミナル環境では、以下で TrueColor ANSI プレビューを実行できます。
->
-> ```bash
-> cargo run --release -p asciikai-app -- --display terminal --theme cyberpunk-tokyo --frames 120
-> ```
+#### 2. ONNX モデルを `models/` に配置する
 
-### 実環境・展示構成で起動する（実カメラ ＋ Redis ＋ Gemini API ＋ ONNX）
+以下の 2 ファイルを `models/` 配下に配置します（取得・エクスポート手順の詳細は [models/README.md](models/README.md) を参照）。
 
-1. **環境変数ファイルを作成し、`GEMINI_API_KEY` を設定する**
+- `models/yolo_person.onnx` — 人物検出用 YOLO（例: `uvx --from ultralytics yolo export model=yolo11n.pt format=onnx imgsz=640 && mv yolo11n.onnx models/yolo_person.onnx`）
+- `models/face_embedding.onnx` — 顔 embedding 用 InsightFace（例: `buffalo_l` の `w600k_r50.onnx` または `buffalo_sc` の `w600k_mbf.onnx` をリネーム配置）
 
-   ```bash
-   cp .env.example .env
-   # .env を開き、`GEMINI_API_KEY` のコメントを外して API キーを設定
-   ```
+#### 3. `GEMINI_API_KEY` を取得し、`.env` を設定する
 
-2. **ローカル Redis を起動する（任意：個体状態・立ち絵 PNG キャッシュの永続化）**
+1. [Google AI Studio (API Keys)](https://aistudio.google.com/apikey) を開き、Google アカウントでログインして **「API キーを作成」** をクリックしてキーをコピーします（画像生成モデル利用には Google Cloud プロジェクトの課金有効化が必要です）。
+2. テンプレートをコピーして `.env` を作成します。
 
-   ```bash
-   make redis-up
-   ```
+```bash
+cp .env.example .env
+```
 
-3. **ONNX モデルを配置する（任意：実映像からの人物検出・顔 embedding）**
+`.env` を開き、取得した API キーと環境に合わせて以下を設定します。
 
-   [models/README.md](models/README.md) を参照して `models/yolo_person.onnx` / `models/face_embedding.onnx` を配置します。必要に応じて `.env` で `ORT_DYLIB_PATH`（`libonnxruntime` へのパス）を指定してください。
+```dotenv
+GEMINI_API_KEY=<あなたの Gemini API キー>
+REDIS_URL=redis://127.0.0.1:6379
+ORT_DYLIB_PATH=/opt/homebrew/lib/libonnxruntime.dylib   # 環境の libonnxruntime パスに合わせる
+ASCIIKAI_THEME=isekai-fantasy
+```
 
-4. **実カメラ入力を有効にしてフルスクリーン起動する**
+#### 4. Redis を起動する
 
-   ```bash
-   cargo run --release -p asciikai-app --features camera-native -- \
-     --source camera \
-     --display wgpu \
-     --fullscreen \
-     --frames 0
-   ```
+```bash
+make redis-up
+```
+
+#### 5. 実カメラ ＋ Live-ASCII ウィンドウで起動する
+
+```bash
+cargo run --release -p asciikai-app --features camera-native -- \
+  --source camera \
+  --display wgpu \
+  --frames 0 \
+  --debug-overlay
+```
+
+プロジェクター展示などでフルスクリーン起動する場合は `--fullscreen` を追加します。
+
+```bash
+cargo run --release -p asciikai-app --features camera-native -- \
+  --source camera \
+  --display wgpu \
+  --fullscreen \
+  --frames 0
+```
+
+### 正常起動の確認ポイント
+
+起動ログに以下の 5 つがすべて出力され、カメラの前に立った人物の透過立ち絵が生成・ASCII 描画されればミニマム構成は正常に動作しています。
+
+- `YOLO ONNX detector initialized`（未出力なら `models/yolo_person.onnx` / `ORT_DYLIB_PATH` を確認）
+- `ONNX face/body feature extractor initialized`（未出力なら `models/face_embedding.onnx` を確認）
+- `connected to Redis store`（未出力なら `make redis-up` / `REDIS_URL` を確認）
+- `Nano Banana 3 direct Gemini API client ready`（未出力なら `.env` の `GEMINI_API_KEY` を確認）
+- `winit/wgpu display initialized`
+
+> 各コンポーネント（ONNX / Redis / Gemini API）は障害・未準備時でもアプリ全体が落ちないようフォールバック機構を備えています。ログに `falling back` / `offline mode` が出ている場合は上記の該当箇所を見直してください。
 
 ---
 
@@ -71,16 +107,16 @@ cargo run --release -p asciikai-app -- --display wgpu --frames 0 --debug-overlay
 
 ```mermaid
 flowchart TD
-    Cam["カメラ / 画像 / 合成ソース"] --> Frame["asciikai-vision<br/>フレーム取得・前処理"]
-    Frame --> Detect["asciikai-vision<br/>YOLO検出・手前優先(1〜4人)"]
-    Detect --> Track["asciikai-vision<br/>ByteTrack短期追跡"]
-    Track --> ReID["asciikai-vision / asciikai-store<br/>顔アライメント・複合特徴ReID"]
-    ReID <--> Redis[("Redis<br/>接続プール・障害時InMemory縮退")]
+    Cam["カメラ (nokhwa) / 画像入力"] --> Frame["asciikai-vision<br/>フレーム取得・前処理"]
+    Frame --> Detect["asciikai-vision<br/>YOLO ONNX 検出・手前優先(1〜4人)"]
+    Detect --> Track["asciikai-vision<br/>ByteTrack 短期追跡"]
+    Track --> ReID["asciikai-vision / asciikai-store<br/>顔アライメント・複合特徴 ReID"]
+    ReID <--> Redis[("Redis<br/>接続プール・状態/立ち絵キャッシュ")]
     ReID -->|既存個体| Compose
     ReID -->|新規個体・非同期| Gen["asciikai-gen<br/>Gemini API (Nano Banana 3)"]
     Gen -->|透過PNG| Redis
     Gen -->|生成中はプレースホルダー| Compose["asciikai-render<br/>ASCII変換・手前優先合成・タイトル回避"]
-    Compose --> Display["asciikai-app<br/>winit/wgpu・ANSI・Headless"]
+    Compose --> Display["asciikai-app<br/>winit/wgpu ネイティブ表示 / 投影"]
 ```
 
 ## CLI オプション・環境変数・操作キー
@@ -92,16 +128,16 @@ flowchart TD
 | `--config <PATH>` | `config/default.toml` | アプリ設定ファイル |
 | `--themes <PATH>` | `config/themes.toml` | 服装テーマプリセット定義 |
 | `--theme <KEY>` | 設定値 / `ASCIIKAI_THEME` | 服装テーマ切替（`isekai-fantasy`, `cyberpunk-tokyo`, `japanese-festival`, `sci-fi-explorer`） |
-| `--source <KIND>` | `synthetic` | 映像入力ソース（`synthetic` / `image` / `camera`※） |
+| `--source <KIND>` | `synthetic` | 映像入力ソース（`camera`※ / `image` / テスト用 `synthetic`） |
 | `--input <PATH>` | — | `--source image` 時の PNG/JPEG ファイルまたはディレクトリ |
-| `--display <MODE>` | `headless` | 表示バックエンド（`wgpu` / `terminal` / `headless`） |
+| `--display <MODE>` | `headless` | 表示バックエンド（`wgpu` / `terminal` / テスト用 `headless`） |
 | `--fullscreen` | `false` | `wgpu` 表示時のボーダーレスフルスクリーン起動 |
 | `--debug-overlay` | `false` | デバッグ HUD オーバーレイの初期表示 |
 | `--benchmark` | `false` | ステージ別 p50/p95/p99 レイテンシ表を出力 |
 | `--frames <N>` | `30` | 処理フレーム数（`0` で無制限・展示常時稼働向け） |
 | `--max-persons <N>` | 設定値 (`4`) | 手前優先で追跡する最大人数（1〜4） |
 
-※ `--source camera` は `--features camera-native` 付きビルドが必要です（macOS: AVFoundation / Linux: V4L2）。
+※ `--source camera` には `--features camera-native` 付きビルドが必要です（macOS: AVFoundation / Linux: V4L2）。
 
 ### 環境変数（`.env` 対応）
 
@@ -109,10 +145,10 @@ flowchart TD
 
 | 変数名 | 必須/任意 | 説明 |
 | --- | --- | --- |
-| `GEMINI_API_KEY` | 任意 | Gemini API キー。未設定時はオフライン合成立ち絵へ自動フォールバック |
-| `GEMINI_API_BASE_URL` | 任意 | Gemini API エンドポイントの上書き（テスト・プロキシ用途） |
-| `REDIS_URL` | 任意 | Redis 接続先（既定: `redis://127.0.0.1:6379`）。未起動時は InMemory 縮退 |
-| `ORT_DYLIB_PATH` | 任意 | `ort` 動的ロード用 `libonnxruntime` パス（実 ONNX モデル使用時） |
+| `GEMINI_API_KEY` | **必須**（実生成時） | Gemini API キー（Nano Banana 3 直接呼び出し用） |
+| `REDIS_URL` | **必須**（永続化時） | Redis 接続先（既定: `redis://127.0.0.1:6379`） |
+| `ORT_DYLIB_PATH` | 環境に応じ必須 | `ort` 動的ロード用 `libonnxruntime` パス（macOS Homebrew 例: `/opt/homebrew/lib/libonnxruntime.dylib`） |
+| `GEMINI_API_BASE_URL` | 任意 | Gemini API エンドポイントの上書き（プロキシ・検証用途） |
 | `ASCIIKAI_THEME` | 任意 | 起動時テーマの上書き（`--theme` 指定時は CLI が優先） |
 | `RUST_LOG` | 任意 | ログレベル（例: `info,asciikai_app=debug`） |
 
@@ -126,33 +162,38 @@ flowchart TD
 | `R` | `config/default.toml`・`config/themes.toml` をホットリロード（描画設定・マスク即時反映） |
 | `Esc` / `Q` / `Ctrl+C` | 安全終了 |
 
-## パフォーマンス実測値（リリースビルド）
+## 開発・テスト・ベンチマーク（CI / オフライン検証用）
 
-`cargo run --release -p asciikai-app -- --benchmark --frames 300 --debug-overlay`（1280x720 合成入力・合成検出器、160x60 ASCII、4 人同時追跡＋再出現シナリオ、Apple Silicon）:
-
-| 指標 | 実測値 | 設計目標 |
-| --- | --- | --- |
-| ByteTrack 追跡 (`track` avg / p95) | `0.001 ms` / `0.002 ms` | `< 1 ms` |
-| 顔アライメント＋ReID (`reid` avg / p95) | `0.353 ms` / `0.508 ms` | `< 8 ms` |
-| ASCII 合成＋マスク＋HUD＋差分 (`render` avg / p95) | `0.028 ms` / `0.040 ms` | `< 5 ms` |
-| パイプライン全体 CPU オーバーヘッド (`total` p95) | `0.759 ms`（実効 `1,766.5 fps`） | `< 33.3 ms (30fps)` |
-| GPU インスタンス差分転送量 | フルバッファ比 **7.5%**（約 92.5% 削減） | 差分更新で最小化 |
-
-※ 実 ONNX モデル推論時の検出・顔特徴レイテンシは配置するモデルおよび実行プロバイダ（CoreML / CUDA / CPU）に依存しますが、CPU パイプライン全体が 1ms 未満のため 30fps 目標に対して 32ms 以上の余力を確保しています。
-
-## 開発・検証コマンド
+実機（カメラ・ONNX・API キー）を使わずにコード品質や CPU パイプライン負荷を検証したい場合は以下を実行します。
 
 ```bash
-# フォーマット・Clippy・全単体テスト・rustdoc を一括検証
+# フォーマット・Clippy・全 45 単体テスト・rustdoc を一括検証
 make verify
 
-# 300 フレームベンチマーク（ステージ別 p50/p95/p99 計測）
+# 合成入力による 300 フレーム CPU パイプラインベンチマーク（p50/p95/p99 計測）
 cargo run --release -p asciikai-app -- --benchmark --frames 300 --debug-overlay
 
 # ローカル Redis の起動 / 停止
 make redis-up
 make redis-down
 ```
+
+<details>
+<summary>参考: リリースビルド CPU パイプライン実測値（300 フレーム・Apple Silicon）</summary>
+
+`--benchmark --frames 300 --debug-overlay`（1280x720 合成入力、160x60 ASCII、4 人同時追跡＋再出現シナリオ）:
+
+| 指標 | 実測値 | 設計目標 |
+| --- | --- | --- |
+| ByteTrack 追跡 (`track` avg / p95) | `0.001 ms` / `0.002 ms` | `< 1 ms` |
+| 顔アライメント＋ReID (`reid` avg / p95) | `0.353 ms` / `0.508 ms` | `< 8 ms` |
+| ASCII 合成＋マスク＋HUD＋差分 (`render` avg / p95) | `0.028 ms` / `0.040 ms` | `< 5 ms` |
+| CPU オーバーヘッド合計 (`total` p95) | `0.759 ms`（実効 `1,766.5 fps`） | `< 33.3 ms (30fps)` |
+| GPU インスタンス差分転送量 | フルバッファ比 **7.5%**（約 92.5% 削減） | 差分更新で最小化 |
+
+※ 実 ONNX モデル推論のレイテンシは配置モデルと実行プロバイダ（CoreML / CUDA / CPU）に依存します。
+
+</details>
 
 ## リポジトリ構成
 
@@ -179,10 +220,10 @@ asciikai/
 
 ## トラブルシューティング
 
-- **Redis に接続できない**: `make redis-up` で Docker Redis を起動してください。Redis が停止していても自動で `InMemory` フォールバックへ縮退し、描画ループは停止しません。
-- **`GEMINI_API_KEY` にダミー文字列を入れたまま失敗する**: オフラインで動作確認したい場合は `.env` の `GEMINI_API_KEY` をコメントアウト（または削除）してください。未設定時のみ自動で `SyntheticTachieClient` へフォールバックします。
-- **ONNX モデル読み込みエラー**: `models/README.md` に従い `models/yolo_person.onnx` / `models/face_embedding.onnx` を配置してください。未配置時は自動で合成検出器・決定論的特徴抽出器にフォールバックします。また `ort` は `load-dynamic` 構成のため、実行環境に応じて `ORT_DYLIB_PATH` で `libonnxruntime` のパスを指定できます。
-- **カメラが開けない**: `--features camera-native` を付けてビルドし、OS のカメラ権限（macOS の場合はターミナル／アプリのカメラ許可）を付与してください。
+- **`YOLO ONNX model not found` / `failed to load ONNX model` が出る**: `models/yolo_person.onnx`・`models/face_embedding.onnx` の配置と、`.env` の `ORT_DYLIB_PATH`（`libonnxruntime` の実パス）を確認してください。
+- **カメラが開けない**: `--features camera-native` を付けてビルドし、OS のカメラ権限（macOS の場合は「システム設定 → プライバシーとセキュリティ → カメラ」でターミナルアプリを許可）を付与してください。
+- **`Redis unreachable` が出る**: `make redis-up` で Docker Redis が起動しているか、`.env` の `REDIS_URL` が一致しているか確認してください。
+- **`GEMINI_API_KEY not set` または HTTP 401/403 が出る**: `.env` に有効な `GEMINI_API_KEY` が設定されているか、余分な空白やダミー文字列が入っていないか確認してください。
 
 ## ドキュメント & 実装レポート索引
 

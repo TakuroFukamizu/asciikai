@@ -1,14 +1,44 @@
 # ONNX モデル配置ディレクトリ
 
-このディレクトリは Phase 1〜2 で使用する ONNX 推論モデルをローカル配置するための場所です。
+このディレクトリに人物検出（YOLO）および顔 embedding 抽出（InsightFace）の ONNX モデルを配置します。
 モデル重みファイル（`*.onnx`, `*.ort` 等）は大容量のため `.gitignore` で除外しています。
 
-## 想定モデル（`config/default.toml` の `[detection]` に対応）
+## 必須・任意モデル一覧（`config/default.toml` の `[detection]` に対応）
 
-| ファイル名（例） | 用途 | 導入フェーズ | 備考 |
+| ファイル名 | 必須/任意 | 入力仕様 | 想定モデル例 |
 | --- | --- | --- | --- |
-| `yolo_person.onnx` | 人物検出（最大 1〜4 人・手前優先） | Phase 1 | YOLO 系軽量モデル（例: YOLOv8n / YOLO11n） |
-| `face_embedding.onnx` | 顔ランドマーク / embedding 抽出 | Phase 2 | InsightFace 系軽量モデル（アライメント前提） |
-| `osnet_light.onnx`（任意） | 軽量 body embedding（補助特徴） | Phase 2（条件付き） | 性能バジェット内でのみ有効化 |
+| `yolo_person.onnx` | **必須** | NCHW `[1, 3, 640, 640]` RGB `0..1`、出力 `[1, 84, 8400]`（COCO class 0 = person） | Ultralytics YOLO11n / YOLOv8n |
+| `face_embedding.onnx` | **必須** | NCHW `[1, 3, 112, 112]` RGB `(x - 127.5) / 128.0`、出力 512 次元 embedding | InsightFace `w600k_mbf.onnx`（軽量）または `w600k_r50.onnx`（高精度） |
+| `osnet_light.onnx` | 任意 | NCHW `[1, 3, 256, 128]` RGB ImageNet 正規化 | OSNet 軽量版（`config/default.toml` の `body_model_path` 指定時のみ有効） |
+
+## モデル準備手順の例
+
+### 1. ONNX Runtime 共有ライブラリの導入
+
+本プロジェクトは `ort` の `load-dynamic` 構成を使用しています。
+
+```bash
+# macOS (Homebrew)
+brew install onnxruntime
+# .env に設定: ORT_DYLIB_PATH=/opt/homebrew/lib/libonnxruntime.dylib
+```
+
+### 2. `models/yolo_person.onnx` の用意（YOLO11n / YOLOv8n）
+
+一時的な Python 環境（例: `uv` / `pip`）で Ultralytics 公式重みを ONNX エクスポートして配置します（ランタイム実行時に Python は不要です）。
+
+```bash
+uvx --from ultralytics yolo export model=yolo11n.pt format=onnx imgsz=640
+mv yolo11n.onnx models/yolo_person.onnx
+```
+
+### 3. `models/face_embedding.onnx` の用意（InsightFace）
+
+InsightFace の事前学習済みモデルパック（`buffalo_sc` の `w600k_mbf.onnx` または `buffalo_l` の `w600k_r50.onnx`）から顔認識 ONNX ファイルを展開し、`models/face_embedding.onnx` として配置します。
+
+```bash
+# 例: buffalo_l.zip を展開後
+cp /path/to/buffalo_l/w600k_r50.onnx models/face_embedding.onnx
+```
 
 > 注意: 毎フレーム重い ReID モデルを複数同時実行したり、高精度な 3D 骨格推定を毎フレーム実行する構成は設計方針上非推奨です（[docs/reid-design.md](../docs/reid-design.md) 参照）。
