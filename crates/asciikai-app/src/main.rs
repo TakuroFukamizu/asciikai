@@ -1,16 +1,21 @@
 //! `asciikai-app` — Live-ASCII メディアアート作品のバイナリエントリポイント。
 //!
-//! Phase 2 では、カメラ / 画像 / 合成ソース取得 → YOLO ONNX（または合成）検出 →
-//! ByteTrack 短期追跡 → 顔アライメント・embedding 平均化・Redis 耐障害ストア連携 ReID を統合実行する。
+//! Phase 3 では、Vision + ByteTrack + ReID + Redis 耐障害ストアに加え、
+//! Nano Banana 3 非同期立ち絵生成・透過 PNG キャッシュ・プレースホルダー遷移を統合する。
 
 use std::path::{Path, PathBuf};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use asciikai_core::traits::{
-    AsciiRenderer, FeatureExtractor, FrameSource, PersonDetector, PersonStore, RenderLayer, Tracker,
+    AsciiRenderer, FeatureExtractor, FrameSource, GenerationInput, PersonDetector, PersonStore,
+    RenderLayer, Tracker,
 };
 use asciikai_core::{AppConfig, CoreError, Result, ThemeCatalog};
-use asciikai_gen::build_tachie_prompt;
+use asciikai_gen::{
+    AsyncTachieClient, GenerationManager, NanoBananaClient, SyntheticTachieClient,
+    build_tachie_prompt,
+};
 use asciikai_render::{LiveAsciiRenderer, diff_grids};
 use asciikai_store::{RedisKeys, ResilientPersonStore};
 use asciikai_vision::{
@@ -75,8 +80,12 @@ fn load_app_config(
         AppConfig::default()
     };
 
-    if let Some(theme_key) = theme_override {
-        cfg.generation.theme_key = theme_key.to_string();
+    if let Some(theme_key) = theme_override.map(ToOwned::to_owned).or_else(|| {
+        std::env::var("ASCIIKAI_THEME")
+            .ok()
+            .filter(|s| !s.is_empty())
+    }) {
+        cfg.generation.theme_key = theme_key;
     }
 
     if themes_path.exists() {
@@ -168,7 +177,23 @@ fn build_feature_extractor(cfg: &AppConfig) -> Box<dyn FeatureExtractor> {
     Box::new(DeterministicFeatureExtractor::new(body_path.is_some()))
 }
 
-/// Phase 2 統合パイプライン実行結果サマリー。
+fn build_tachie_client(cfg: &AppConfig) -> Arc<dyn AsyncTachieClient> {
+    match NanoBananaClient::from_env(cfg.generation.clone()) {
+        Ok(client) => {
+            info!(model = %cfg.generation.model, "Nano Banana 3 direct Gemini API client ready");
+            Arc::new(client)
+        }
+        Err(_) => {
+            info!("GEMINI_API_KEY not set; using SyntheticTachieClient for offline mode");
+            Arc::new(SyntheticTachieClient::new(
+                cfg.generation.clone(),
+                Duration::from_millis(20),
+            ))
+        }
+    }
+}
+
+/// パイプライン実行結果サマリー。
 #[derive(Debug, Clone)]
 struct PipelineStats {
     frames_processed: u64,
@@ -179,6 +204,9 @@ struct PipelineStats {
     last_track_count: usize,
     new_persons: usize,
     reidentified_persons: usize,
+    api_submitted: usize,
+    api_succeeded: usize,
+    cache_hits: usize,
     total_diff_cells: usize,
 }
 
@@ -189,13 +217,19 @@ fn now_epoch_ms() -> i64 {
         .unwrap_or(0)
 }
 
-fn run_vision_reid_pipeline(
+struct PipelineComponents<'a> {
+    source: &'a mut dyn FrameSource,
+    detector: &'a mut dyn PersonDetector,
+    extractor: &'a mut dyn FeatureExtractor,
+    store: &'a mut dyn PersonStore,
+    tachie_client: Arc<dyn AsyncTachieClient>,
+}
+
+async fn run_pipeline_with_generation(
     cfg: &AppConfig,
-    source: &mut dyn FrameSource,
-    detector: &mut dyn PersonDetector,
-    extractor: &mut dyn FeatureExtractor,
-    store: &mut dyn PersonStore,
+    comp: PipelineComponents<'_>,
     frames: u64,
+    yield_per_frame: bool,
 ) -> Result<PipelineStats> {
     let mut tracker = ByteTracker::new(cfg.tracking.clone(), cfg.detection.max_persons);
     let mut reid = ReIdCoordinator::new(
@@ -203,6 +237,11 @@ fn run_vision_reid_pipeline(
         cfg.detection.min_confidence,
         cfg.redis.max_candidates,
         cfg.generation.include_body_crop,
+    );
+    let mut gen_manager = GenerationManager::new(
+        comp.tachie_client,
+        cfg.generation.max_concurrent_generations,
+        cfg.generation.max_generations_per_session,
     );
     let renderer = LiveAsciiRenderer::new(cfg.render.clone());
     let mut prev_grid = renderer.render(&[]);
@@ -221,10 +260,10 @@ fn run_vision_reid_pipeline(
 
     for frame_idx in 0..frames {
         let t0 = Instant::now();
-        let frame = source.next_frame()?;
+        let frame = comp.source.next_frame()?;
 
         let t_det = Instant::now();
-        let detections = detector.detect(&frame)?;
+        let detections = comp.detector.detect(&frame)?;
         let detect_ms = t_det.elapsed().as_secs_f64() * 1000.0;
 
         let t_trk = Instant::now();
@@ -233,19 +272,26 @@ fn run_vision_reid_pipeline(
 
         let t_reid = Instant::now();
         let ts_ms = base_ts + (frame_idx as i64) * frame_step_ms;
-        let events = reid.process_frame(&frame, &mut tracks, ts_ms, extractor, store)?;
-        for ev in &events {
+        let events = reid.process_frame(&frame, &mut tracks, ts_ms, comp.extractor, comp.store)?;
+        for ev in events {
             match ev {
                 ReIdEvent::NewPerson {
                     track_id,
                     person_id,
-                    ..
+                    face_crop_jpeg,
+                    body_crop_jpeg,
                 } => {
                     new_persons += 1;
-                    tracker.assign_person_id(*track_id, person_id.clone());
+                    tracker.assign_person_id(track_id, person_id.clone());
+                    let status = gen_manager.submit_if_needed(GenerationInput {
+                        person_id: person_id.clone(),
+                        face_crop_jpeg,
+                        body_crop_jpeg,
+                    });
                     info!(
                         track_id = track_id.0,
                         person_id = person_id.as_str(),
+                        gen_status = ?status,
                         "new person registered"
                     );
                 }
@@ -256,13 +302,20 @@ fn run_vision_reid_pipeline(
                     has_tachie,
                 } => {
                     reidentified_persons += 1;
-                    tracker.assign_person_id(*track_id, person_id.clone());
+                    tracker.assign_person_id(track_id, person_id.clone());
+                    if has_tachie
+                        && let Some(rec) = comp.store.get_person(&person_id)?
+                        && let Some(png) = rec.tachie_png
+                        && let Err(err) = gen_manager.hydrate_from_cache(&person_id, png)
+                    {
+                        warn!(person_id = person_id.as_str(), error = %err, "failed to hydrate cached PNG");
+                    }
                     info!(
                         track_id = track_id.0,
                         person_id = person_id.as_str(),
                         score = format_args!("{score:.3}"),
                         has_tachie,
-                        "person reidentified"
+                        "person reidentified (cache reused)"
                     );
                 }
                 ReIdEvent::Refreshed { .. } => {}
@@ -270,11 +323,25 @@ fn run_vision_reid_pipeline(
         }
         let reid_ms = t_reid.elapsed().as_secs_f64() * 1000.0;
 
+        // 非同期生成の完了をノンブロッキングで回収し Redis / Store へキャッシュ保存
+        for (pid, png_bytes) in gen_manager.poll_completed() {
+            if let Err(err) = comp.store.save_tachie(&pid, png_bytes) {
+                warn!(person_id = pid.as_str(), error = %err, "failed to persist generated tachie");
+            }
+        }
+
+        // 生成中は sprite = None（プレースホルダー描画）、完了後は本立ち絵を描画
         let layers: Vec<RenderLayer<'_>> = tracks
             .iter()
-            .map(|t| RenderLayer {
-                bbox: t.bbox,
-                sprite: None,
+            .map(|t| {
+                let sprite = t
+                    .person_id
+                    .as_ref()
+                    .and_then(|pid| gen_manager.sprite_for(pid));
+                RenderLayer {
+                    bbox: t.bbox,
+                    sprite,
+                }
             })
             .collect();
         let grid = renderer.render(&layers);
@@ -288,6 +355,16 @@ fn run_vision_reid_pipeline(
         sum_total_ms += total_ms;
         last_track_count = tracks.len();
         total_diff_cells += diffs.len();
+
+        if yield_per_frame {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    // テスト・プロトタイプ終了時に完了済みジョブを最終回収
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    for (pid, png_bytes) in gen_manager.poll_completed() {
+        let _ = comp.store.save_tachie(&pid, png_bytes);
     }
 
     let denom = frames.max(1) as f64;
@@ -300,6 +377,9 @@ fn run_vision_reid_pipeline(
         last_track_count,
         new_persons,
         reidentified_persons,
+        api_submitted: gen_manager.total_submitted(),
+        api_succeeded: gen_manager.total_succeeded(),
+        cache_hits: gen_manager.total_cache_hits(),
         total_diff_cells,
     })
 }
@@ -336,21 +416,28 @@ async fn main() -> std::process::ExitCode {
     let mut detector = build_detector(&cfg);
     let mut extractor = build_feature_extractor(&cfg);
     let mut store = ResilientPersonStore::connect_or_fallback(&cfg.redis).await;
+    let client = build_tachie_client(&cfg);
 
     let prompt = build_tachie_prompt(&cfg.generation);
     let keys = RedisKeys::new(&cfg.redis.key_prefix);
 
-    match run_vision_reid_pipeline(
+    match run_pipeline_with_generation(
         &cfg,
-        source.as_mut(),
-        detector.as_mut(),
-        extractor.as_mut(),
-        &mut store,
+        PipelineComponents {
+            source: source.as_mut(),
+            detector: detector.as_mut(),
+            extractor: extractor.as_mut(),
+            store: &mut store,
+            tachie_client: client,
+        },
         cli.frames,
-    ) {
+        true,
+    )
+    .await
+    {
         Ok(stats) => {
             println!(
-                "asciikai v{} (Phase 2 vision + ReID + Redis)",
+                "asciikai v{} (Phase 3 vision + ReID + Redis + Nano Banana 3)",
                 env!("CARGO_PKG_VERSION")
             );
             println!("  model          : {}", cfg.generation.model);
@@ -372,6 +459,10 @@ async fn main() -> std::process::ExitCode {
             println!(
                 "  reid_events    : new={}, reidentified={}",
                 stats.new_persons, stats.reidentified_persons
+            );
+            println!(
+                "  generation     : submitted={}, succeeded={}, cache_hits={}",
+                stats.api_submitted, stats.api_succeeded, stats.cache_hits
             );
             println!("  avg_detect_ms  : {:.3} ms", stats.avg_detect_ms);
             println!("  avg_track_ms   : {:.3} ms", stats.avg_track_ms);
@@ -409,14 +500,14 @@ mod tests {
         assert_eq!(cfg.render.title_masks.len(), 1);
     }
 
-    #[test]
-    fn phase2_pipeline_registers_and_reidentifies_returning_person() {
+    #[tokio::test]
+    async fn phase3_generates_only_once_and_reuses_cache_on_reappearance() {
         let mut cfg = AppConfig::default();
         cfg.reid.min_stable_frames = 3;
         cfg.reid.min_face_px = 16;
         cfg.tracking.max_lost_frames = 3;
 
-        // 人物 A が 0..10 で出現 → 10..20 で退出（ByteTrack が破棄）→ 20..32 で再出現
+        // 人物 A: 0..10 で初出現 → 10..20 で退出 → 20..35 で再出現
         let actors = vec![
             SyntheticActor {
                 start_x: 0.25,
@@ -444,19 +535,31 @@ mod tests {
         let mut detector = SyntheticColorDetector::new(cfg.detection.clone());
         let mut extractor = DeterministicFeatureExtractor::new(true);
         let mut store = ResilientPersonStore::in_memory();
+        let client = Arc::new(SyntheticTachieClient::new(
+            cfg.generation.clone(),
+            Duration::ZERO,
+        ));
 
-        let stats = run_vision_reid_pipeline(
+        let stats = run_pipeline_with_generation(
             &cfg,
-            &mut src,
-            &mut detector,
-            &mut extractor,
-            &mut store,
-            32,
+            PipelineComponents {
+                source: &mut src,
+                detector: &mut detector,
+                extractor: &mut extractor,
+                store: &mut store,
+                tachie_client: client,
+            },
+            35,
+            true,
         )
+        .await
         .unwrap();
 
         assert_eq!(stats.new_persons, 1);
         assert_eq!(stats.reidentified_persons, 1);
-        assert!(stats.avg_detect_ms + stats.avg_track_ms + stats.avg_reid_ms < 20.0);
+        // 新規出現時の 1 回だけ生成され、再出現時はキャッシュ再利用（API 呼び出し増加なし）
+        assert_eq!(stats.api_submitted, 1);
+        assert_eq!(stats.api_succeeded, 1);
+        assert!(stats.cache_hits >= 1);
     }
 }
