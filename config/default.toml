@@ -18,11 +18,11 @@ face_model_path = "models/face_embedding.onnx"
 body_model_path = ""
 
 [tracking]
-# ByteTrack 相当のパラメータ
-high_score_threshold = 0.60
-low_score_threshold = 0.20
-match_iou_threshold = 0.30
-max_lost_frames = 30
+# ByteTrack 相当のパラメータ（近距離で顔がアップになった際の低信頼度救済を含む）
+high_score_threshold = 0.45
+low_score_threshold = 0.15
+match_iou_threshold = 0.25
+max_lost_frames = 45
 
 [reid]
 # 安定フレーム判定（選択的 embedding 更新）

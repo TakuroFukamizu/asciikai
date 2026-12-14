@@ -326,16 +326,21 @@ impl Tracker for ByteTracker {
             track.stable_frames = track.stable_frames.saturating_add(1);
         }
 
-        // 4. Stage 2: 未一致の Tracked トラックと低信頼度検出をマッチング（一時遮蔽を救済）
-        let remaining_tracked: Vec<usize> = unmatched_tracks_1
+        // 4. Stage 2: 未一致の Tracked および直近 Lost トラックと低信頼度検出をマッチング
+        //    （一時遮蔽やカメラ近距離での顔アップによる信頼度低下を救済）
+        let remaining_candidates: Vec<usize> = unmatched_tracks_1
             .iter()
             .copied()
-            .filter(|&ti| self.tracks[ti].state == TrackState::Tracked)
+            .filter(|&ti| {
+                self.tracks[ti].state == TrackState::Tracked
+                    || (self.tracks[ti].state == TrackState::Lost
+                        && self.tracks[ti].lost_frames <= 15)
+            })
             .collect();
-        let stage2_min_iou = (self.config.match_iou_threshold * 0.65).max(0.15);
+        let stage2_min_iou = (self.config.match_iou_threshold * 0.50).max(0.10);
 
         let (stage2_matches, unmatched_tracks_2, _unmatched_low_dets) = Self::associate(
-            &remaining_tracked,
+            &remaining_candidates,
             &low_dets,
             &self.tracks,
             detections,
@@ -357,12 +362,14 @@ impl Tracker for ByteTracker {
         }
 
         // 5. マッチしなかったトラックを Lost へ遷移・期限切れを破棄
-        let stage1_lost_only: Vec<usize> = unmatched_tracks_1
+        let stage1_older_lost: Vec<usize> = unmatched_tracks_1
             .into_iter()
-            .filter(|&ti| self.tracks[ti].state == TrackState::Lost)
+            .filter(|&ti| {
+                self.tracks[ti].state == TrackState::Lost && self.tracks[ti].lost_frames > 15
+            })
             .collect();
 
-        for ti in unmatched_tracks_2.into_iter().chain(stage1_lost_only) {
+        for ti in unmatched_tracks_2.into_iter().chain(stage1_older_lost) {
             let track = &mut self.tracks[ti];
             track.state = TrackState::Lost;
             track.lost_frames = track.lost_frames.saturating_add(1);
@@ -545,5 +552,32 @@ mod tests {
         assert_eq!(tracker.total_track_count(), 1);
         let _ = tracker.update(&[]); // lost = 3 > 2 → pruned
         assert_eq!(tracker.total_track_count(), 0);
+    }
+
+    #[test]
+    fn tracker_rescues_recently_lost_closeup_track_with_low_score_detection() {
+        let mut tracker = ByteTracker::new(TrackingConfig::default(), 4);
+
+        // Frame 1: 近距離の顔アップ（大きな bbox）で高信頼度検出
+        let t1 = tracker.update(&[Detection {
+            bbox: BoundingBox::new(0.10, 0.05, 0.80, 0.90),
+            confidence: 0.85,
+            pose: None,
+        }]);
+        assert_eq!(t1.len(), 1);
+        let id = t1[0].track_id;
+
+        // Frame 2-3: 顔がさらに近づき一時的に検出欠損（Lost 状態）
+        assert!(tracker.update(&[]).is_empty());
+        assert!(tracker.update(&[]).is_empty());
+
+        // Frame 4: 低信頼度 (0.22) で再検出されても Stage 2 で同一 track_id を復帰できること
+        let t4 = tracker.update(&[Detection {
+            bbox: BoundingBox::new(0.12, 0.02, 0.82, 0.95),
+            confidence: 0.22,
+            pose: None,
+        }]);
+        assert_eq!(t4.len(), 1);
+        assert_eq!(t4[0].track_id, id);
     }
 }

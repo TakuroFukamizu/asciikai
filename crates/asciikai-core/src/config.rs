@@ -80,10 +80,10 @@ pub struct TrackingConfig {
 impl Default for TrackingConfig {
     fn default() -> Self {
         Self {
-            high_score_threshold: 0.60,
-            low_score_threshold: 0.20,
-            match_iou_threshold: 0.30,
-            max_lost_frames: 30,
+            high_score_threshold: 0.45,
+            low_score_threshold: 0.15,
+            match_iou_threshold: 0.25,
+            max_lost_frames: 45,
         }
     }
 }
