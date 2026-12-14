@@ -52,16 +52,17 @@
 
 ---
 
-## Phase 3: Nano Banana 3 直接呼び出しと透過 PNG 取得・キャッシュ
+## Phase 3: Nano Banana 3 直接呼び出しと透過 PNG 取得・キャッシュ（完了）
 
-**対象クレート**: `asciikai-gen`, `asciikai-store`, `asciikai-app`
+**対象クレート**: `asciikai-gen`, `asciikai-store`, `asciikai-app`  
+**実装結果レポート**: [docs/reports/phase-3-report.md](reports/phase-3-report.md)
 
-- [ ] `reqwest` + `tokio` による Gemini API (`gemini-nano-banana-3`) 直接呼び出し実装
-- [ ] 顔クロップ（必須）＋全身クロップ（任意）の JPEG エンコードと Base64 添付
-- [ ] `config/themes.toml` のテーマ設定および CLI `--theme` によるプロンプト切替
-- [ ] 透過 PNG 検証と Redis (`tachie_png`) へのキャッシュ保存・再利用
-- [ ] 同一 `person_id` の重複生成抑止・セマフォ同時実行数制限・エラーリトライ
-- [ ] 生成中プレースホルダー（シルエット等）の状態遷移実装
+- [x] `reqwest` + `tokio` による Gemini API (`gemini-nano-banana-3`) 直接呼び出し実装
+- [x] 顔クロップ（必須）＋全身クロップ（任意）の JPEG エンコードと Base64 添付
+- [x] `config/themes.toml` のテーマ設定および CLI `--theme` によるプロンプト切替
+- [x] 透過 PNG 検証と Redis (`tachie_png`) へのキャッシュ保存・再利用
+- [x] 同一 `person_id` の重複生成抑止・セマフォ同時実行数制限・エラーリトライ
+- [x] 生成中プレースホルダー（シルエット等）の状態遷移実装
 
 **完了条件（DoD）**:
 - 新規個体検知時に非同期で透過 PNG 立ち絵が生成され Redis に保存される。
