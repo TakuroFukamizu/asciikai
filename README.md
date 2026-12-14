@@ -35,9 +35,10 @@ brew install onnxruntime
 以下の 2 ファイルを `models/` 配下に配置します（高精度版や詳細は [models/README.md](models/README.md) を参照）。
 
 ```bash
-# 人物検出用 YOLO (YOLO11n → models/yolo_person.onnx)
-uvx --from ultralytics yolo export model=yolo11n.pt format=onnx imgsz=640
-mv yolo11n.onnx models/yolo_person.onnx
+# 人物検出＋17関節ポーズ用 YOLO (YOLO11n-pose 推奨 → models/yolo_person.onnx)
+# ※ 頭・手足の動き同期が自動で有効になります（通常の yolo11n.pt も後方互換で利用可能）
+uvx --from ultralytics yolo export model=yolo11n-pose.pt format=onnx imgsz=640
+mv yolo11n-pose.onnx models/yolo_person.onnx
 
 # 顔 embedding 用 InsightFace 公式 Releases (buffalo_sc 軽量版・約 15MB → models/face_embedding.onnx)
 curl -L -o /tmp/buffalo_sc.zip https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_sc.zip

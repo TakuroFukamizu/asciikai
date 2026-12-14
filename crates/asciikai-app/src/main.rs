@@ -10,6 +10,7 @@ mod display;
 mod metrics;
 mod overlay;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,7 +20,9 @@ use asciikai_core::traits::{
     FeatureExtractor, FrameSource, GenerationInput, PersonDetector, PersonStore, RenderLayer,
     Tracker,
 };
-use asciikai_core::{AppConfig, CellDiff, CoreError, Result, ThemeCatalog};
+use asciikai_core::{
+    AppConfig, CellDiff, CoreError, PersonId, PersonPose, Result, ThemeCatalog, TrackId,
+};
 use asciikai_gen::{
     AsyncTachieClient, GenerationManager, NanoBananaClient, SyntheticTachieClient,
     build_tachie_prompt,
@@ -28,7 +31,8 @@ use asciikai_render::{AsciiDiffTracker, LiveAsciiRenderer};
 use asciikai_store::{RedisKeys, ResilientPersonStore};
 use asciikai_vision::{
     ByteTracker, DeterministicFeatureExtractor, ImageSequenceFrameSource, OnnxFeatureExtractor,
-    ReIdCoordinator, ReIdEvent, SyntheticColorDetector, SyntheticFrameSource, YoloOnnxDetector,
+    PoseSmoother, ReIdCoordinator, ReIdEvent, SyntheticColorDetector, SyntheticFrameSource,
+    YoloOnnxDetector, extract_sprite_rest_pose,
 };
 use clap::{Parser, ValueEnum};
 use display::{
@@ -269,6 +273,8 @@ struct LivePipeline<'a> {
     extractor: &'a mut dyn FeatureExtractor,
     store: &'a mut dyn PersonStore,
     tracker: ByteTracker,
+    pose_smoother: PoseSmoother,
+    rest_poses: HashMap<PersonId, PersonPose>,
     reid: ReIdCoordinator,
     gen_manager: GenerationManager,
     renderer: LiveAsciiRenderer,
@@ -277,6 +283,7 @@ struct LivePipeline<'a> {
     metrics: MetricsCollector,
     redis_degraded: bool,
     debug_overlay: bool,
+    last_pose_active: bool,
     base_ts_ms: i64,
     frame_step_ms: i64,
     frame_index: u64,
@@ -335,6 +342,8 @@ impl<'a> LivePipeline<'a> {
             extractor: init.extractor,
             store: init.store,
             tracker,
+            pose_smoother: PoseSmoother::default(),
+            rest_poses: HashMap::new(),
             reid,
             gen_manager,
             renderer,
@@ -343,6 +352,7 @@ impl<'a> LivePipeline<'a> {
             metrics: MetricsCollector::new(1000),
             redis_degraded: init.redis_degraded,
             debug_overlay: init.debug_overlay,
+            last_pose_active: false,
             base_ts_ms: now_epoch_ms(),
             frame_step_ms,
             frame_index: 0,
@@ -376,6 +386,7 @@ impl<'a> LivePipeline<'a> {
                     } else {
                         let new_client = build_tachie_client(&self.cfg, Duration::from_millis(20));
                         self.gen_manager.replace_client(new_client);
+                        self.rest_poses.clear();
                         self.renderer
                             .set_background_theme(Some(self.cfg.generation.theme.key.clone()));
                         info!(
@@ -441,10 +452,20 @@ impl<'a> LivePipeline<'a> {
 
         let t_trk = Instant::now();
         let mut tracks = self.tracker.update(&detections);
+        let ts_ms = self.base_ts_ms + (self.frame_index as i64) * self.frame_step_ms;
+        let active_track_ids: Vec<TrackId> = tracks.iter().map(|t| t.track_id).collect();
+        self.pose_smoother.retain_tracks(&active_track_ids);
+        let mut any_pose = false;
+        for track in &mut tracks {
+            if let Some(raw_pose) = track.pose {
+                track.pose = Some(self.pose_smoother.smooth(track.track_id, &raw_pose, ts_ms));
+                any_pose = true;
+            }
+        }
+        self.last_pose_active = any_pose;
         let track_ms = t_trk.elapsed().as_secs_f64() * 1000.0;
 
         let t_reid = Instant::now();
-        let ts_ms = self.base_ts_ms + (self.frame_index as i64) * self.frame_step_ms;
         let events =
             self.reid
                 .process_frame(&frame, &mut tracks, ts_ms, self.extractor, self.store)?;
@@ -518,6 +539,21 @@ impl<'a> LivePipeline<'a> {
             }
         }
 
+        // 立ち絵が準備できた個体について、基準骨格（Rest Pose）を初回のみ自動抽出してキャッシュ
+        for track in &tracks {
+            if let Some(pid) = &track.person_id
+                && !self.rest_poses.contains_key(pid)
+                && let Some(sprite) = self.gen_manager.sprite_for(pid)
+            {
+                let rest = extract_sprite_rest_pose(
+                    self.detector,
+                    sprite,
+                    self.cfg.render.alpha_threshold,
+                );
+                self.rest_poses.insert(pid.clone(), rest);
+            }
+        }
+
         let t_rnd = Instant::now();
         // 生成待機中（または生成失敗時）は、幾何学シルエットではなくカメラ映像の本人クロップを
         // リアルタイム Live-ASCII プレビューとして描画し、立ち絵完了と同時に透過立ち絵へ切り替える。
@@ -541,14 +577,23 @@ impl<'a> LivePipeline<'a> {
             .iter()
             .zip(&live_crops)
             .map(|(t, live_crop)| {
-                let sprite = t
-                    .person_id
-                    .as_ref()
-                    .and_then(|pid| self.gen_manager.sprite_for(pid))
-                    .or(live_crop.as_ref());
-                RenderLayer {
-                    bbox: t.bbox,
-                    sprite,
+                if let Some(pid) = t.person_id.as_ref()
+                    && let Some(sprite) = self.gen_manager.sprite_for(pid)
+                {
+                    RenderLayer {
+                        bbox: t.bbox,
+                        sprite: Some(sprite),
+                        live_pose: t.pose.as_ref(),
+                        rest_pose: self.rest_poses.get(pid),
+                    }
+                } else {
+                    // ライブカメラ映像プレビュー中は既に本人が動いているため二重変形しない
+                    RenderLayer {
+                        bbox: t.bbox,
+                        sprite: live_crop.as_ref(),
+                        live_pose: None,
+                        rest_pose: None,
+                    }
                 }
             })
             .collect();
@@ -600,6 +645,7 @@ impl<'a> LivePipeline<'a> {
                 gen_failed: self.gen_manager.total_failed(),
                 gen_error_hint,
                 redis_degraded: self.redis_degraded,
+                pose_active: self.last_pose_active,
                 diff_ratio: self.gpu_diff_bytes_ratio(),
             };
             apply_debug_overlay(&mut grid, &hud, &self.cfg.render.title_masks);

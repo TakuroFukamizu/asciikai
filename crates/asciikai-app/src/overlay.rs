@@ -23,6 +23,8 @@ pub struct DebugOverlayInfo {
     pub gen_error_hint: Option<String>,
     /// Redis が縮退（InMemory フォールバック）中か。
     pub redis_degraded: bool,
+    /// YOLO11n-pose によるリアルタイム骨格同期が稼働中か。
+    pub pose_active: bool,
     /// GPU 差分転送比率 (`0.0..=1.0`)。
     pub diff_ratio: f64,
 }
@@ -52,11 +54,17 @@ pub fn apply_debug_overlay(
     } else {
         String::new()
     };
+    let pose_label = if info.pose_active {
+        "POSE:ON"
+    } else {
+        "POSE:OFF"
+    };
     let line = format!(
-        " FPS:{:>5.1} | PERS:{}/{} | THEME:{} | GEN:{}/{}{} | {} | DIFF:{:>4.1}% | [F]ull [D]bg [T]heme [R]eload [Q]uit ",
+        " FPS:{:>5.1} | PERS:{}/{} | {} | THEME:{} | GEN:{}/{}{} | {} | DIFF:{:>4.1}% | [F]ull [D]bg [T]heme [R]eload [Q]uit ",
         info.fps,
         info.active_persons,
         info.max_persons,
+        pose_label,
         info.theme_key,
         info.gen_succeeded,
         info.gen_submitted,
@@ -306,6 +314,7 @@ mod tests {
             gen_failed: 1,
             gen_error_hint: Some("BILLING".to_string()),
             redis_degraded: false,
+            pose_active: true,
             diff_ratio: 0.08,
         };
 

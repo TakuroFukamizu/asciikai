@@ -1,7 +1,7 @@
 # 立ち絵生成テーマ服装プリセット
 # --theme <name> または config/default.toml の [generation].theme で切替可能
 
-base_style = "anime style, deformed cute face, standing full body, clean silhouette, front-facing"
+base_style = "anime style, deformed cute face, standing full body, symmetrical A-pose, arms slightly away from body, legs slightly apart, clean silhouette, front-facing"
 background_directive = "transparent background"
 
 [themes.isekai-fantasy]

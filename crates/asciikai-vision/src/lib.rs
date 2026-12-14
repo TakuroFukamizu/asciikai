@@ -3,6 +3,7 @@
 pub mod camera;
 pub mod detector;
 pub mod face;
+pub mod pose_filter;
 pub mod reid;
 pub mod tracker;
 
@@ -13,14 +14,15 @@ use asciikai_core::{BoundingBox, Detection, Embedding, ReIdConfig};
 pub use camera::{ImageSequenceFrameSource, SyntheticActor, SyntheticFrameSource};
 pub use detector::{
     COCO_PERSON_CLASS_ID, DEFAULT_YOLO_INPUT_SIZE, LetterboxInfo, ScriptedDetector,
-    SyntheticColorDetector, YoloOnnxDetector, apply_nms, decode_yolo_person_detections,
-    preprocess_yolo_letterbox,
+    SyntheticColorDetector, YOLO_POSE_CHANNELS, YoloOnnxDetector, apply_nms,
+    decode_yolo_person_detections, extract_sprite_rest_pose, preprocess_yolo_letterbox,
 };
 pub use face::{
     ALIGNED_FACE_SIZE, ARCFACE_REF_LANDMARKS_112, DeterministicFeatureExtractor, FaceLandmarks,
     OnnxFeatureExtractor, SimilarityTransform2D, align_face_112, encode_rgba_to_jpeg,
     estimate_face_from_person_bbox, estimate_similarity_transform,
 };
+pub use pose_filter::PoseSmoother;
 pub use reid::{ReIdCoordinator, ReIdEvent, StabilityGate};
 pub use tracker::{ByteTracker, solve_linear_assignment};
 
@@ -192,26 +194,32 @@ mod tests {
             Detection {
                 bbox: BoundingBox::new(0.0, 0.0, 0.1, 0.1),
                 confidence: 0.9,
+                pose: None,
             },
             Detection {
                 bbox: BoundingBox::new(0.0, 0.0, 0.5, 0.5),
                 confidence: 0.8,
+                pose: None,
             },
             Detection {
                 bbox: BoundingBox::new(0.0, 0.0, 0.4, 0.4),
                 confidence: 0.85,
+                pose: None,
             },
             Detection {
                 bbox: BoundingBox::new(0.0, 0.0, 0.3, 0.3),
                 confidence: 0.95,
+                pose: None,
             },
             Detection {
                 bbox: BoundingBox::new(0.0, 0.0, 0.2, 0.2),
                 confidence: 0.7,
+                pose: None,
             },
             Detection {
                 bbox: BoundingBox::new(0.0, 0.0, 0.8, 0.8),
                 confidence: 0.2,
+                pose: None,
             },
         ];
 

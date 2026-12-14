@@ -3,7 +3,10 @@
 use std::path::Path;
 
 use asciikai_core::traits::PersonDetector;
-use asciikai_core::{BoundingBox, CoreError, Detection, DetectionConfig, Result, RgbaImage};
+use asciikai_core::{
+    BoundingBox, COCO_KEYPOINT_COUNT, CoreError, Detection, DetectionConfig, Keypoint2D,
+    PersonPose, Result, RgbaImage,
+};
 use ndarray::Array4;
 use ort::session::Session;
 use ort::value::TensorRef;
@@ -15,6 +18,9 @@ pub const DEFAULT_YOLO_INPUT_SIZE: u32 = 640;
 
 /// COCO クラス ID における `person` クラス番号。
 pub const COCO_PERSON_CLASS_ID: usize = 0;
+
+/// YOLO11n-pose / YOLOv8n-pose の出力チャンネル数 (`4 bbox + 1 conf + 17 * 3 keypoints`)。
+pub const YOLO_POSE_CHANNELS: usize = 5 + COCO_KEYPOINT_COUNT * 3;
 
 /// Letterbox リサイズ時の座標逆変換パラメータ。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -34,6 +40,14 @@ pub struct LetterboxInfo {
 }
 
 impl LetterboxInfo {
+    /// モデル入力座標系（`px, py` ピクセル）を元画像の正規化座標 `(nx, ny)` へ逆変換する。
+    pub fn unletterbox_point(&self, px: f32, py: f32) -> (f32, f32) {
+        let nx = (((px - self.pad_x) / self.scale) / self.orig_width.max(1) as f32).clamp(0.0, 1.0);
+        let ny =
+            (((py - self.pad_y) / self.scale) / self.orig_height.max(1) as f32).clamp(0.0, 1.0);
+        (nx, ny)
+    }
+
     /// モデル入力座標系（`cx, cy, w, h` ピクセル）を元画像の正規化 `BoundingBox` へ逆変換する。
     pub fn unletterbox_cxcywh(&self, cx: f32, cy: f32, w: f32, h: f32) -> BoundingBox {
         let x1_in = cx - w * 0.5;
@@ -150,9 +164,9 @@ pub fn decode_yolo_person_detections(
     let d1 = shape[1];
     let d2 = shape[2];
 
-    // YOLOv8/11 標準は [1, 4+C, N] (例: [1, 84, 8400])。
+    // YOLOv8/11 標準は [1, 4+C, N] (例: [1, 84, 8400] / [1, 56, 8400])。
     // 転置出力 [1, N, 4+C] の場合は d1 > d2 かつ d2 >= 5 として自動判別する。
-    let channel_first = d1 <= d2;
+    let channel_first = d1 <= d2 || d2 < 5;
     let (channels, num_boxes) = if channel_first { (d1, d2) } else { (d2, d1) };
     if channels < 5 {
         return Err(CoreError::Vision(format!(
@@ -161,6 +175,7 @@ pub fn decode_yolo_person_detections(
     }
 
     let mut raw = Vec::new();
+    let is_pose_model = channels == YOLO_POSE_CHANNELS;
     let person_channel = 4 + COCO_PERSON_CLASS_ID;
 
     for i in 0..num_boxes {
@@ -196,9 +211,25 @@ pub fn decode_yolo_person_detections(
             h * scale_mul,
         );
         if bbox.area() > 1e-5 {
+            let pose = if is_pose_model {
+                let mut keypoints = [Keypoint2D::default(); COCO_KEYPOINT_COUNT];
+                for (k_idx, slot) in keypoints.iter_mut().enumerate() {
+                    let base = 5 + k_idx * 3;
+                    let kx = read(base) * scale_mul;
+                    let ky = read(base + 1) * scale_mul;
+                    let kc = read(base + 2).clamp(0.0, 1.0);
+                    let (nx, ny) = letterbox.unletterbox_point(kx, ky);
+                    *slot = Keypoint2D::new(nx, ny, kc);
+                }
+                Some(PersonPose { keypoints })
+            } else {
+                None
+            };
+
             raw.push(Detection {
                 bbox,
                 confidence: score.clamp(0.0, 1.0),
+                pose,
             });
         }
     }
@@ -348,6 +379,7 @@ impl PersonDetector for SyntheticColorDetector {
                 Detection {
                     bbox,
                     confidence: 0.92,
+                    pose: None,
                 }
             })
             .collect();
@@ -358,6 +390,90 @@ impl PersonDetector for SyntheticColorDetector {
             self.config.max_persons,
         ))
     }
+}
+
+/// 生成済み透過立ち絵 PNG に対して 1 回だけ `detector`（YOLO11n-pose）を実行し、
+/// 透過余白トリミング後のローカル `[0..1]` 座標系における基準骨格（Rest Pose）を自動抽出する。
+///
+/// 検出専用モデル時や一部キーポイントの信頼度が低い箇所は、標準 A-pose テンプレートで補完する。
+pub fn extract_sprite_rest_pose(
+    detector: &mut dyn PersonDetector,
+    sprite: &RgbaImage,
+    alpha_threshold: u8,
+) -> PersonPose {
+    let fallback = PersonPose::default_a_pose_local();
+    if sprite.width == 0 || sprite.height == 0 {
+        return fallback;
+    }
+
+    // 1. 透過余白の外接矩形（asciikai-render の opaque_content_bounds と同一座標系）を算出
+    let step = (sprite.width.min(sprite.height) / 128).max(1);
+    let mut min_x = sprite.width;
+    let mut min_y = sprite.height;
+    let mut max_x = 0_u32;
+    let mut max_y = 0_u32;
+    let mut found = false;
+
+    let mut y = 0;
+    while y < sprite.height {
+        let mut x = 0;
+        while x < sprite.width {
+            if let Some([_, _, _, a]) = sprite.pixel(x, y)
+                && a >= alpha_threshold
+            {
+                found = true;
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+            x += step;
+        }
+        y += step;
+    }
+    if !found {
+        return fallback;
+    }
+
+    let pad = step.saturating_sub(1);
+    let tx0 = min_x.saturating_sub(pad) as f32 / sprite.width as f32;
+    let ty0 = min_y.saturating_sub(pad) as f32 / sprite.height as f32;
+    let tx1 = (max_x + pad + 1).min(sprite.width) as f32 / sprite.width as f32;
+    let ty1 = (max_y + pad + 1).min(sprite.height) as f32 / sprite.height as f32;
+    let tw = (tx1 - tx0).max(1e-4);
+    let th = (ty1 - ty0).max(1e-4);
+
+    // 2. 透過部分を中間グレーへ合成した画像で YOLO11n-pose 推論を 1 回だけ実行
+    let mut composited = Vec::with_capacity(sprite.pixels.len());
+    for px in sprite.pixels.chunks_exact(4) {
+        let a = f32::from(px[3]) / 255.0;
+        let bg = 128.0 * (1.0 - a);
+        composited.push((f32::from(px[0]) * a + bg) as u8);
+        composited.push((f32::from(px[1]) * a + bg) as u8);
+        composited.push((f32::from(px[2]) * a + bg) as u8);
+        composited.push(255);
+    }
+    let Ok(flat_img) = RgbaImage::new(sprite.width, sprite.height, composited) else {
+        return fallback;
+    };
+
+    let Ok(dets) = detector.detect(&flat_img) else {
+        return fallback;
+    };
+    let Some(pose) = dets.into_iter().find_map(|d| d.pose) else {
+        return fallback;
+    };
+
+    // 3. 検出できた高信頼度キーポイントをトリミング済みローカル [0..1] 空間へ写像
+    let mut out = fallback.keypoints;
+    for (i, kp) in pose.keypoints.iter().enumerate() {
+        if kp.confidence >= 0.35 {
+            let lx = ((kp.x - tx0) / tw).clamp(0.0, 1.0);
+            let ly = ((kp.y - ty0) / th).clamp(0.0, 1.0);
+            out[i] = Keypoint2D::new(lx, ly, kp.confidence);
+        }
+    }
+    PersonPose { keypoints: out }
 }
 
 /// 事前に定義したフレームごとの検出結果列を返すテスト用検出器。
@@ -463,5 +579,98 @@ mod tests {
         for pair in dets.windows(2) {
             assert!(pair[0].bbox.area() >= pair[1].bbox.area());
         }
+    }
+
+    #[test]
+    fn decode_yolo_pose_56_channels_extracts_17_keypoints() {
+        let letterbox = LetterboxInfo {
+            orig_width: 1280,
+            orig_height: 720,
+            input_size: 640,
+            scale: 0.5,
+            pad_x: 0.0,
+            pad_y: 140.0,
+        };
+        let num_boxes = 2;
+        let channels = YOLO_POSE_CHANNELS; // 56
+        let mut data = vec![0.0_f32; channels * num_boxes];
+
+        // 候補 0: 中央の人物 (orig: cx=0.5, cy=0.5, w=0.5, h=0.5)
+        data[0] = 320.0;
+        data[num_boxes] = 320.0;
+        data[2 * num_boxes] = 320.0;
+        data[3 * num_boxes] = 180.0;
+        data[4 * num_boxes] = 0.92;
+        // NOSE (index 0): 入力画像 (320, 230) → 元画像 (0.5, 0.25)
+        data[5 * num_boxes] = 320.0;
+        data[6 * num_boxes] = 230.0;
+        data[7 * num_boxes] = 0.95;
+        // LEFT_WRIST (index 9): 入力画像 (480, 230) → 元画像 (0.75, 0.25)
+        let lw_base = 5 + 9 * 3;
+        data[lw_base * num_boxes] = 480.0;
+        data[(lw_base + 1) * num_boxes] = 230.0;
+        data[(lw_base + 2) * num_boxes] = 0.88;
+
+        // 候補 1: 低信頼度 → 除外
+        data[4 * num_boxes + 1] = 0.1;
+
+        let dets = decode_yolo_person_detections(
+            &[1, channels, num_boxes],
+            &data,
+            letterbox,
+            0.5,
+            0.45,
+            4,
+        )
+        .unwrap();
+        assert_eq!(dets.len(), 1);
+        let pose = dets[0]
+            .pose
+            .expect("YOLO11n-pose 56ch should decode PersonPose");
+        let nose = pose.keypoints[asciikai_core::kp::NOSE];
+        assert!((nose.x - 0.5).abs() < 1e-3);
+        assert!((nose.y - 0.25).abs() < 1e-3);
+        assert!((nose.confidence - 0.95).abs() < 1e-5);
+        let lw = pose.keypoints[asciikai_core::kp::LEFT_WRIST];
+        assert!((lw.x - 0.75).abs() < 1e-3);
+        assert!((lw.y - 0.25).abs() < 1e-3);
+    }
+
+    #[test]
+    fn extract_sprite_rest_pose_maps_into_trimmed_opaque_bounds() {
+        // 100x100 画像のうち x=[20..80), y=[10..90) が不透明
+        let mut pixels = vec![0_u8; 100 * 100 * 4];
+        for y in 10..90 {
+            for x in 20..80 {
+                let idx = (y * 100 + x) * 4;
+                pixels[idx] = 200;
+                pixels[idx + 1] = 180;
+                pixels[idx + 2] = 160;
+                pixels[idx + 3] = 255;
+            }
+        }
+        let sprite = RgbaImage::new(100, 100, pixels).unwrap();
+
+        let mut pose = PersonPose {
+            keypoints: [Keypoint2D::default(); asciikai_core::COCO_KEYPOINT_COUNT],
+        };
+        // 元画像座標 (0.50, 0.26) → トリミング空間 ((0.50-0.20)/0.60, (0.26-0.10)/0.80) = (0.50, 0.20)
+        pose.keypoints[asciikai_core::kp::NOSE] = Keypoint2D::new(0.50, 0.26, 0.95);
+        // 低信頼度キーポイントは default_a_pose_local で補完される
+        pose.keypoints[asciikai_core::kp::LEFT_ANKLE] = Keypoint2D::new(0.1, 0.1, 0.05);
+
+        let mut detector = ScriptedDetector::new(vec![vec![Detection {
+            bbox: BoundingBox::new(0.2, 0.1, 0.6, 0.8),
+            confidence: 0.9,
+            pose: Some(pose),
+        }]]);
+
+        let rest = extract_sprite_rest_pose(&mut detector, &sprite, 32);
+        let nose = rest.keypoints[asciikai_core::kp::NOSE];
+        assert!((nose.x - 0.50).abs() < 0.02);
+        assert!((nose.y - 0.20).abs() < 0.02);
+        let fallback_ankle =
+            PersonPose::default_a_pose_local().keypoints[asciikai_core::kp::LEFT_ANKLE];
+        assert!((rest.keypoints[asciikai_core::kp::LEFT_ANKLE].y - fallback_ankle.y).abs() < 1e-4);
     }
 }

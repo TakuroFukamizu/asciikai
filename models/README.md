@@ -7,7 +7,7 @@
 
 | ファイル名 | 必須/任意 | 入力仕様 | 想定モデル例 |
 | --- | --- | --- | --- |
-| `yolo_person.onnx` | **必須** | NCHW `[1, 3, 640, 640]` RGB `0..1`、出力 `[1, 84, 8400]`（COCO class 0 = person） | Ultralytics YOLO11n / YOLOv8n |
+| `yolo_person.onnx` | **必須** | NCHW `[1, 3, 640, 640]` RGB `0..1`、出力 `[1, 56, 8400]`（Pose: 推奨）または `[1, 84, 8400]`（検出のみ） | **Ultralytics YOLO11n-pose（頭・手足同期対応・推奨）** または YOLO11n |
 | `face_embedding.onnx` | **必須** | NCHW `[1, 3, 112, 112]` RGB `(x - 127.5) / 128.0`、出力 512 次元 embedding | InsightFace `w600k_mbf.onnx`（軽量）または `w600k_r50.onnx`（高精度） |
 | `osnet_light.onnx` | 任意 | NCHW `[1, 3, 256, 128]` RGB ImageNet 正規化 | OSNet 軽量版（`config/default.toml` の `body_model_path` 指定時のみ有効） |
 
@@ -23,13 +23,14 @@ brew install onnxruntime
 # .env に設定: ORT_DYLIB_PATH=/opt/homebrew/lib/libonnxruntime.dylib
 ```
 
-### 2. `models/yolo_person.onnx` の用意（YOLO11n / YOLOv8n）
+### 2. `models/yolo_person.onnx` の用意（YOLO11n-pose 推奨）
 
-一時的な Python 環境（例: `uv` / `pip`）で Ultralytics 公式重みを ONNX エクスポートして配置します（ランタイム実行時に Python は不要です）。
+一時的な Python 環境（例: `uv` / `pip`）で Ultralytics 公式重みを ONNX エクスポートして配置します（ランタイム実行時に Python は不要です）。  
+**`yolo11n-pose.pt`** を使うと、1 回の推論で人物検出と同時に 17 関節（頭・肩・腕・脚）を取得でき、立ち絵のリアルタイム動き同期が自動で有効になります（通常の `yolo11n.pt` も引き続き利用可能）。
 
 ```bash
-uvx --from ultralytics yolo export model=yolo11n.pt format=onnx imgsz=640
-mv yolo11n.onnx models/yolo_person.onnx
+uvx --from ultralytics yolo export model=yolo11n-pose.pt format=onnx imgsz=640
+mv yolo11n-pose.onnx models/yolo_person.onnx
 ```
 
 ### 3. `models/face_embedding.onnx` の用意（InsightFace 公式 Releases）

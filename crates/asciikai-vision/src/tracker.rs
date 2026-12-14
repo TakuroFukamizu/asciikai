@@ -6,7 +6,9 @@
 //! - トラックの `Tracked` / `Lost` / `Removed` ライフサイクル管理と `stable_frames` 計測
 
 use asciikai_core::traits::Tracker;
-use asciikai_core::{BoundingBox, Detection, PersonId, Track, TrackId, TrackState, TrackingConfig};
+use asciikai_core::{
+    BoundingBox, Detection, PersonId, PersonPose, Track, TrackId, TrackState, TrackingConfig,
+};
 
 /// 等速 8 状態カルマンフィルタ（対角共分散近似による超高速・安定版）。
 #[derive(Debug, Clone)]
@@ -78,6 +80,7 @@ struct InternalTrack {
     kalman: KalmanBoxFilter,
     bbox: BoundingBox,
     confidence: f32,
+    pose: Option<PersonPose>,
     state: TrackState,
     stable_frames: u32,
     lost_frames: u32,
@@ -91,6 +94,7 @@ impl InternalTrack {
             bbox: self.bbox,
             confidence: self.confidence,
             stable_frames: self.stable_frames,
+            pose: self.pose,
         }
     }
 }
@@ -314,6 +318,9 @@ impl Tracker for ByteTracker {
             track.kalman.update(det.bbox);
             track.bbox = track.kalman.current_bbox();
             track.confidence = det.confidence;
+            if det.pose.is_some() {
+                track.pose = det.pose;
+            }
             track.state = TrackState::Tracked;
             track.lost_frames = 0;
             track.stable_frames = track.stable_frames.saturating_add(1);
@@ -341,6 +348,9 @@ impl Tracker for ByteTracker {
             track.kalman.update(det.bbox);
             track.bbox = track.kalman.current_bbox();
             track.confidence = det.confidence;
+            if det.pose.is_some() {
+                track.pose = det.pose;
+            }
             track.state = TrackState::Tracked;
             track.lost_frames = 0;
             track.stable_frames = track.stable_frames.saturating_add(1);
@@ -381,6 +391,7 @@ impl Tracker for ByteTracker {
                 kalman: KalmanBoxFilter::new(det.bbox),
                 bbox: det.bbox,
                 confidence: det.confidence,
+                pose: det.pose,
                 state: TrackState::Tracked,
                 stable_frames: 1,
                 lost_frames: 0,
@@ -412,6 +423,7 @@ mod tests {
         let t1 = tracker.update(&[Detection {
             bbox: BoundingBox::new(0.20, 0.20, 0.20, 0.50),
             confidence: 0.90,
+            pose: None,
         }]);
         assert_eq!(t1.len(), 1);
         let id = t1[0].track_id;
@@ -424,6 +436,7 @@ mod tests {
         let t3 = tracker.update(&[Detection {
             bbox: BoundingBox::new(0.22, 0.20, 0.20, 0.50),
             confidence: 0.88,
+            pose: None,
         }]);
         assert_eq!(t3.len(), 1);
         assert_eq!(t3[0].track_id, id);
@@ -432,6 +445,7 @@ mod tests {
         let t4 = tracker.update(&[Detection {
             bbox: BoundingBox::new(0.24, 0.20, 0.20, 0.50),
             confidence: 0.35,
+            pose: None,
         }]);
         assert_eq!(t4.len(), 1);
         assert_eq!(t4[0].track_id, id);
@@ -453,10 +467,12 @@ mod tests {
                 Detection {
                     bbox: BoundingBox::new(ax, 0.15, 0.25, 0.65),
                     confidence: 0.92,
+                    pose: None,
                 },
                 Detection {
                     bbox: BoundingBox::new(bx, 0.30, 0.14, 0.40),
                     confidence: 0.89,
+                    pose: None,
                 },
             ];
             let tracks = tracker.update(&dets);
@@ -479,22 +495,27 @@ mod tests {
             Detection {
                 bbox: BoundingBox::new(0.00, 0.10, 0.25, 0.70),
                 confidence: 0.90,
+                pose: None,
             },
             Detection {
                 bbox: BoundingBox::new(0.26, 0.15, 0.20, 0.60),
                 confidence: 0.90,
+                pose: None,
             },
             Detection {
                 bbox: BoundingBox::new(0.48, 0.20, 0.16, 0.50),
                 confidence: 0.90,
+                pose: None,
             },
             Detection {
                 bbox: BoundingBox::new(0.66, 0.25, 0.13, 0.42),
                 confidence: 0.90,
+                pose: None,
             },
             Detection {
                 bbox: BoundingBox::new(0.82, 0.30, 0.08, 0.25),
                 confidence: 0.90,
+                pose: None,
             },
         ];
         let tracks = tracker.update(&dets);
@@ -515,6 +536,7 @@ mod tests {
         let _ = tracker.update(&[Detection {
             bbox: BoundingBox::new(0.2, 0.2, 0.2, 0.5),
             confidence: 0.9,
+            pose: None,
         }]);
         assert_eq!(tracker.total_track_count(), 1);
 

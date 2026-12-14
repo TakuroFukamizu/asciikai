@@ -10,6 +10,7 @@
 | [0001](0001-rust-core-architecture.md) | コア処理を Rust 中心のワークスペースで実装する | Accepted | 2026-12-14 |
 | [0002](0002-direct-gemini-api-no-comfyui.md) | ComfyUI を使用せず Gemini API (Nano Banana 3) を直接呼び出す | Accepted | 2026-12-14 |
 | [0003](0003-hybrid-reid-strategy.md) | 短期 ByteTrack ＋ 長期 Redis 複合特徴によるハイブリッド個体識別 | Accepted | 2026-12-14 |
+| [0004](0004-2d-pose-lbs-motion-sync.md) | YOLO11n-pose 単一パス推論 ＋ 純粋 Rust 2D ソフトスキニングによる頭・手足モーション同期 | Accepted | 2026-12-14 |
 
 ## テンプレート
 

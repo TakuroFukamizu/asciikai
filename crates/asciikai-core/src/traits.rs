@@ -5,7 +5,8 @@
 
 use crate::error::Result;
 use crate::types::{
-    AsciiGrid, BoundingBox, Detection, Embedding, PersonId, PersonRecord, RgbaImage, Track,
+    AsciiGrid, BoundingBox, Detection, Embedding, PersonId, PersonPose, PersonRecord, RgbaImage,
+    Track,
 };
 
 /// カメラや録画ファイル等からフレームを取得するソース境界。
@@ -92,6 +93,10 @@ pub struct RenderLayer<'a> {
     pub bbox: BoundingBox,
     /// 透過立ち絵の RGBA 画像（生成中の場合は `None` でプレースホルダー描画）。
     pub sprite: Option<&'a RgbaImage>,
+    /// ライブ人物の 2D 骨格（正規化画面座標。指定時は 2D スキニングで頭・手足を同期）。
+    pub live_pose: Option<&'a PersonPose>,
+    /// 立ち絵側の基準骨格（トリミング済みローカル `[0..1]` 座標。`None` なら標準 A-pose を使用）。
+    pub rest_pose: Option<&'a PersonPose>,
 }
 
 /// ASCII レンダリング境界。

@@ -161,7 +161,7 @@ impl Default for ThemeCatalog {
         themes.insert(default_theme.key.clone(), default_theme);
         Self {
             base_style:
-                "anime style, deformed cute face, standing full body, clean silhouette, front-facing"
+                "anime style, deformed cute face, standing full body, symmetrical A-pose, arms slightly away from body, legs slightly apart, clean silhouette, front-facing"
                     .to_string(),
             background_directive: "transparent background".to_string(),
             themes,
@@ -293,7 +293,7 @@ impl Default for GenerationConfig {
             model: "gemini-nano-banana-3".to_string(),
             theme_key: theme.key.clone(),
             base_style:
-                "anime style, deformed cute face, standing full body, clean silhouette, front-facing"
+                "anime style, deformed cute face, standing full body, symmetrical A-pose, arms slightly away from body, legs slightly apart, clean silhouette, front-facing"
                     .to_string(),
             background_directive: "transparent background".to_string(),
             theme,
