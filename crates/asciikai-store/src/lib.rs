@@ -1,11 +1,18 @@
-//! `asciikai-store` — Redis スキーマ定義・位置絞り込み候補検索・テスト用 InMemory ストア。
-//!
-//! Phase 2 で実 Redis 接続プール実装（`redis` + `deadpool-redis`）を追加する。
+//! `asciikai-store` — Redis スキーマ定義・接続プール実装・障害時フォールバック・テスト用 InMemory ストア。
+
+pub mod codec;
+pub mod redis_store;
 
 use std::collections::HashMap;
 
 use asciikai_core::traits::PersonStore;
 use asciikai_core::{BoundingBox, CoreError, PersonId, PersonRecord, Result};
+
+pub use codec::{
+    decode_bbox_json, decode_embedding_le, decode_person_hash, encode_bbox_json,
+    encode_embedding_le, encode_person_hash,
+};
+pub use redis_store::{RedisPersonStore, ResilientPersonStore};
 
 /// Redis Hash フィールド名定数（設計書 4.5 準拠）。
 pub mod fields {

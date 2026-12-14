@@ -2,6 +2,8 @@
 
 pub mod camera;
 pub mod detector;
+pub mod face;
+pub mod reid;
 pub mod tracker;
 
 use std::collections::VecDeque;
@@ -14,6 +16,12 @@ pub use detector::{
     SyntheticColorDetector, YoloOnnxDetector, apply_nms, decode_yolo_person_detections,
     preprocess_yolo_letterbox,
 };
+pub use face::{
+    ALIGNED_FACE_SIZE, ARCFACE_REF_LANDMARKS_112, DeterministicFeatureExtractor, FaceLandmarks,
+    OnnxFeatureExtractor, SimilarityTransform2D, align_face_112, encode_rgba_to_jpeg,
+    estimate_face_from_person_bbox, estimate_similarity_transform,
+};
+pub use reid::{ReIdCoordinator, ReIdEvent, StabilityGate};
 pub use tracker::{ByteTracker, solve_linear_assignment};
 
 /// 検出結果を信頼度でフィルタし、手前優先（バウンディングボックス面積が大きい順）で最大 `max_persons` 人まで抽出する。
