@@ -33,16 +33,17 @@
 
 ---
 
-## Phase 2: 顔アライメント ＋ embedding 平均化 ＋ Redis 連携 ＋ 再識別ロジック
+## Phase 2: 顔アライメント ＋ embedding 平均化 ＋ Redis 連携 ＋ 再識別ロジック（完了）
 
-**対象クレート**: `asciikai-vision`, `asciikai-store`, `asciikai-app`
+**対象クレート**: `asciikai-vision`, `asciikai-store`, `asciikai-app`  
+**実装結果レポート**: [docs/reports/phase-2-report.md](reports/phase-2-report.md)
 
-- [ ] 顔検出・5 点ランドマークによる簡易アライメントの実装
-- [ ] InsightFace 系 ONNX モデルによる顔 embedding 抽出とマルチフレーム平均化
-- [ ] 選択的 embedding 更新（安定フレーム判定）の実装
-- [ ] `redis` + 接続プールによる `PersonStore` 実装（スキーマ準拠）
-- [ ] 位置・速度フィルタによる Redis 候補絞り込み＋複合特徴スコアリング
-- [ ] （実測評価後）必要に応じて軽量 body embedding（OSNet 等）を追加
+- [x] 顔検出・5 点ランドマークによる簡易アライメントの実装
+- [x] InsightFace 系 ONNX モデルによる顔 embedding 抽出とマルチフレーム平均化
+- [x] 選択的 embedding 更新（安定フレーム判定）の実装
+- [x] `redis` + 接続プールによる `PersonStore` 実装（スキーマ準拠）
+- [x] 位置・速度フィルタによる Redis 候補絞り込み＋複合特徴スコアリング
+- [x] （実測評価後）必要に応じて軽量 body embedding（OSNet 等）を追加（`body_model_path` で任意切替可能に実装）
 
 **完了条件（DoD）**:
 - 同一人物が画角外へ出て数秒〜数分後に再出現した際、同一 `person_id` として再識別される。

@@ -1,19 +1,21 @@
 //! `asciikai-app` — Live-ASCII メディアアート作品のバイナリエントリポイント。
 //!
-//! Phase 1 では設定ファイル読み込み、カメラ / 画像 / 合成ソース取得、YOLO ONNX（または合成）検出、
-//! ByteTrack 短期追跡のリアルタイムプロトタイプを実行する。
+//! Phase 2 では、カメラ / 画像 / 合成ソース取得 → YOLO ONNX（または合成）検出 →
+//! ByteTrack 短期追跡 → 顔アライメント・embedding 平均化・Redis 耐障害ストア連携 ReID を統合実行する。
 
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use asciikai_core::traits::{AsciiRenderer, FrameSource, PersonDetector, RenderLayer, Tracker};
+use asciikai_core::traits::{
+    AsciiRenderer, FeatureExtractor, FrameSource, PersonDetector, PersonStore, RenderLayer, Tracker,
+};
 use asciikai_core::{AppConfig, CoreError, Result, ThemeCatalog};
 use asciikai_gen::build_tachie_prompt;
 use asciikai_render::{LiveAsciiRenderer, diff_grids};
-use asciikai_store::RedisKeys;
+use asciikai_store::{RedisKeys, ResilientPersonStore};
 use asciikai_vision::{
-    ByteTracker, ImageSequenceFrameSource, SyntheticColorDetector, SyntheticFrameSource,
-    YoloOnnxDetector,
+    ByteTracker, DeterministicFeatureExtractor, ImageSequenceFrameSource, OnnxFeatureExtractor,
+    ReIdCoordinator, ReIdEvent, SyntheticColorDetector, SyntheticFrameSource, YoloOnnxDetector,
 };
 use clap::{Parser, ValueEnum};
 use tracing::{info, warn};
@@ -48,7 +50,7 @@ struct Cli {
     /// `--source image` 指定時の画像ファイルまたはディレクトリパス。
     #[arg(long)]
     input: Option<PathBuf>,
-    /// 処理フレーム数（プロトタイプ実行用）。
+    /// 処理フレーム数。
     #[arg(long, default_value_t = 30)]
     frames: u64,
     /// 追跡する最大人数（手前優先、1〜4人）。
@@ -136,38 +138,86 @@ fn build_detector(cfg: &AppConfig) -> Box<dyn PersonDetector> {
     } else {
         info!(
             path = %model_path.display(),
-            "YOLO ONNX model not found; using SyntheticColorDetector for prototype run"
+            "YOLO ONNX model not found; using SyntheticColorDetector"
         );
     }
     Box::new(SyntheticColorDetector::new(cfg.detection.clone()))
 }
 
-/// Phase 1 パイプライン実行結果サマリー。
+fn build_feature_extractor(cfg: &AppConfig) -> Box<dyn FeatureExtractor> {
+    let face_path = Path::new(&cfg.detection.face_model_path);
+    let body_path = (!cfg.detection.body_model_path.is_empty())
+        .then(|| Path::new(&cfg.detection.body_model_path));
+
+    if face_path.exists() {
+        match OnnxFeatureExtractor::from_files(face_path, body_path) {
+            Ok(ext) => {
+                info!(path = %face_path.display(), "ONNX face/body feature extractor initialized");
+                return Box::new(ext);
+            }
+            Err(err) => {
+                warn!(error = %err, "failed to load face ONNX model; falling back to DeterministicFeatureExtractor");
+            }
+        }
+    } else {
+        info!(
+            path = %face_path.display(),
+            "face ONNX model not found; using DeterministicFeatureExtractor"
+        );
+    }
+    Box::new(DeterministicFeatureExtractor::new(body_path.is_some()))
+}
+
+/// Phase 2 統合パイプライン実行結果サマリー。
 #[derive(Debug, Clone)]
-struct PrototypeStats {
+struct PipelineStats {
     frames_processed: u64,
     avg_detect_ms: f64,
     avg_track_ms: f64,
+    avg_reid_ms: f64,
     avg_total_ms: f64,
     last_track_count: usize,
+    new_persons: usize,
+    reidentified_persons: usize,
     total_diff_cells: usize,
 }
 
-fn run_phase1_prototype(
+fn now_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn run_vision_reid_pipeline(
     cfg: &AppConfig,
     source: &mut dyn FrameSource,
     detector: &mut dyn PersonDetector,
+    extractor: &mut dyn FeatureExtractor,
+    store: &mut dyn PersonStore,
     frames: u64,
-) -> Result<PrototypeStats> {
+) -> Result<PipelineStats> {
     let mut tracker = ByteTracker::new(cfg.tracking.clone(), cfg.detection.max_persons);
+    let mut reid = ReIdCoordinator::new(
+        cfg.reid.clone(),
+        cfg.detection.min_confidence,
+        cfg.redis.max_candidates,
+        cfg.generation.include_body_crop,
+    );
     let renderer = LiveAsciiRenderer::new(cfg.render.clone());
     let mut prev_grid = renderer.render(&[]);
 
     let mut sum_detect_ms = 0.0_f64;
     let mut sum_track_ms = 0.0_f64;
+    let mut sum_reid_ms = 0.0_f64;
     let mut sum_total_ms = 0.0_f64;
     let mut last_track_count = 0_usize;
+    let mut new_persons = 0_usize;
+    let mut reidentified_persons = 0_usize;
     let mut total_diff_cells = 0_usize;
+
+    let base_ts = now_epoch_ms();
+    let frame_step_ms = (1000 / cfg.camera.target_fps.max(1)) as i64;
 
     for frame_idx in 0..frames {
         let t0 = Instant::now();
@@ -178,8 +228,47 @@ fn run_phase1_prototype(
         let detect_ms = t_det.elapsed().as_secs_f64() * 1000.0;
 
         let t_trk = Instant::now();
-        let tracks = tracker.update(&detections);
+        let mut tracks = tracker.update(&detections);
         let track_ms = t_trk.elapsed().as_secs_f64() * 1000.0;
+
+        let t_reid = Instant::now();
+        let ts_ms = base_ts + (frame_idx as i64) * frame_step_ms;
+        let events = reid.process_frame(&frame, &mut tracks, ts_ms, extractor, store)?;
+        for ev in &events {
+            match ev {
+                ReIdEvent::NewPerson {
+                    track_id,
+                    person_id,
+                    ..
+                } => {
+                    new_persons += 1;
+                    tracker.assign_person_id(*track_id, person_id.clone());
+                    info!(
+                        track_id = track_id.0,
+                        person_id = person_id.as_str(),
+                        "new person registered"
+                    );
+                }
+                ReIdEvent::Reidentified {
+                    track_id,
+                    person_id,
+                    score,
+                    has_tachie,
+                } => {
+                    reidentified_persons += 1;
+                    tracker.assign_person_id(*track_id, person_id.clone());
+                    info!(
+                        track_id = track_id.0,
+                        person_id = person_id.as_str(),
+                        score = format_args!("{score:.3}"),
+                        has_tachie,
+                        "person reidentified"
+                    );
+                }
+                ReIdEvent::Refreshed { .. } => {}
+            }
+        }
+        let reid_ms = t_reid.elapsed().as_secs_f64() * 1000.0;
 
         let layers: Vec<RenderLayer<'_>> = tracks
             .iter()
@@ -195,36 +284,28 @@ fn run_phase1_prototype(
         let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
         sum_detect_ms += detect_ms;
         sum_track_ms += track_ms;
+        sum_reid_ms += reid_ms;
         sum_total_ms += total_ms;
         last_track_count = tracks.len();
         total_diff_cells += diffs.len();
-
-        if frame_idx == 0 || (frame_idx + 1) % 10 == 0 {
-            let ids: Vec<u64> = tracks.iter().map(|t| t.track_id.0).collect();
-            info!(
-                frame = frame_idx,
-                tracks = tracks.len(),
-                track_ids = ?ids,
-                detect_ms = format_args!("{detect_ms:.2}"),
-                track_ms = format_args!("{track_ms:.2}"),
-                diff_cells = diffs.len(),
-                "frame processed"
-            );
-        }
     }
 
     let denom = frames.max(1) as f64;
-    Ok(PrototypeStats {
+    Ok(PipelineStats {
         frames_processed: frames,
         avg_detect_ms: sum_detect_ms / denom,
         avg_track_ms: sum_track_ms / denom,
+        avg_reid_ms: sum_reid_ms / denom,
         avg_total_ms: sum_total_ms / denom,
         last_track_count,
+        new_persons,
+        reidentified_persons,
         total_diff_cells,
     })
 }
 
-fn main() -> std::process::ExitCode {
+#[tokio::main]
+async fn main() -> std::process::ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -253,14 +334,23 @@ fn main() -> std::process::ExitCode {
         }
     };
     let mut detector = build_detector(&cfg);
+    let mut extractor = build_feature_extractor(&cfg);
+    let mut store = ResilientPersonStore::connect_or_fallback(&cfg.redis).await;
 
     let prompt = build_tachie_prompt(&cfg.generation);
     let keys = RedisKeys::new(&cfg.redis.key_prefix);
 
-    match run_phase1_prototype(&cfg, source.as_mut(), detector.as_mut(), cli.frames) {
+    match run_vision_reid_pipeline(
+        &cfg,
+        source.as_mut(),
+        detector.as_mut(),
+        extractor.as_mut(),
+        &mut store,
+        cli.frames,
+    ) {
         Ok(stats) => {
             println!(
-                "asciikai v{} (Phase 1 vision + ByteTrack prototype)",
+                "asciikai v{} (Phase 2 vision + ReID + Redis)",
                 env!("CARGO_PKG_VERSION")
             );
             println!("  model          : {}", cfg.generation.model);
@@ -269,14 +359,23 @@ fn main() -> std::process::ExitCode {
                 cfg.generation.theme.display_name, cfg.generation.theme.key
             );
             println!("  prompt         : {prompt}");
-            println!("  redis_index    : {}", keys.active_index_key());
+            println!(
+                "  redis          : {} (degraded_fallback={})",
+                keys.active_index_key(),
+                store.is_degraded()
+            );
             println!("  frames         : {}", stats.frames_processed);
             println!(
                 "  active_tracks  : {} (max {})",
                 stats.last_track_count, cfg.detection.max_persons
             );
+            println!(
+                "  reid_events    : new={}, reidentified={}",
+                stats.new_persons, stats.reidentified_persons
+            );
             println!("  avg_detect_ms  : {:.3} ms", stats.avg_detect_ms);
             println!("  avg_track_ms   : {:.3} ms", stats.avg_track_ms);
+            println!("  avg_reid_ms    : {:.3} ms", stats.avg_reid_ms);
             println!("  avg_total_ms   : {:.3} ms", stats.avg_total_ms);
             println!("  total_diffs    : {} cells", stats.total_diff_cells);
             std::process::ExitCode::SUCCESS
@@ -291,6 +390,7 @@ fn main() -> std::process::ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use asciikai_vision::SyntheticActor;
 
     #[test]
     fn loads_repo_default_and_themes_toml() {
@@ -310,16 +410,53 @@ mod tests {
     }
 
     #[test]
-    fn phase1_prototype_runs_30_frames_within_latency_budget() {
-        let cfg = AppConfig::default();
-        let mut src = SyntheticFrameSource::default_demo(320, 180);
-        let mut detector = SyntheticColorDetector::new(cfg.detection.clone());
+    fn phase2_pipeline_registers_and_reidentifies_returning_person() {
+        let mut cfg = AppConfig::default();
+        cfg.reid.min_stable_frames = 3;
+        cfg.reid.min_face_px = 16;
+        cfg.tracking.max_lost_frames = 3;
 
-        let stats = run_phase1_prototype(&cfg, &mut src, &mut detector, 30).unwrap();
-        assert_eq!(stats.frames_processed, 30);
-        assert_eq!(stats.last_track_count, 4);
-        // 検出 + 追跡が設計書バジェット (15ms) を余裕をもって下回ること
-        assert!(stats.avg_detect_ms + stats.avg_track_ms < 15.0);
-        assert!(stats.total_diff_cells > 0);
+        // 人物 A が 0..10 で出現 → 10..20 で退出（ByteTrack が破棄）→ 20..32 で再出現
+        let actors = vec![
+            SyntheticActor {
+                start_x: 0.25,
+                start_y: 0.15,
+                width: 0.26,
+                height: 0.68,
+                vx: 0.002,
+                color: [220, 80, 90],
+                appear_frame: 0,
+                disappear_frame: 10,
+            },
+            SyntheticActor {
+                start_x: 0.27,
+                start_y: 0.15,
+                width: 0.26,
+                height: 0.68,
+                vx: 0.002,
+                color: [220, 80, 90],
+                appear_frame: 20,
+                disappear_frame: 0,
+            },
+        ];
+
+        let mut src = SyntheticFrameSource::new(320, 240, actors);
+        let mut detector = SyntheticColorDetector::new(cfg.detection.clone());
+        let mut extractor = DeterministicFeatureExtractor::new(true);
+        let mut store = ResilientPersonStore::in_memory();
+
+        let stats = run_vision_reid_pipeline(
+            &cfg,
+            &mut src,
+            &mut detector,
+            &mut extractor,
+            &mut store,
+            32,
+        )
+        .unwrap();
+
+        assert_eq!(stats.new_persons, 1);
+        assert_eq!(stats.reidentified_persons, 1);
+        assert!(stats.avg_detect_ms + stats.avg_track_ms + stats.avg_reid_ms < 20.0);
     }
 }
