@@ -2,20 +2,34 @@
 //!
 //! OS 依存・GPU 依存を持たないため、ネイティブ表示（`winit`/`wgpu`）と将来の Wasm 表示の双方で共有できる。
 
-use asciikai_core::traits::{AsciiRenderer, RenderLayer};
-use asciikai_core::{AsciiCell, AsciiGrid, BoundingBox, CellDiff, RenderConfig, RgbaImage};
+pub mod glyphs;
 
-/// 生成中プレースホルダー描画に用いる文字・色。
-const PLACEHOLDER_CELL: AsciiCell = AsciiCell {
-    ch: ':',
-    color: [120, 170, 220],
+use std::fmt::Write;
+
+use asciikai_core::traits::{AsciiRenderer, RenderLayer};
+use asciikai_core::{
+    AsciiCell, AsciiGrid, BoundingBox, CellDiff, ColorMode, RenderConfig, RgbaImage,
 };
 
-/// Live-ASCII レンダラ実装。
+/// プレースホルダーアニメーションに用いる文字サイクル。
+const PLACEHOLDER_RAMP: [char; 4] = ['.', ':', '-', '='];
+
+/// 連続する変更セル区間（GPU バッファの部分更新 `queue.write_buffer` 最適化用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirtyRange {
+    /// 1 次元セル配列上の開始インデックス（含む）。
+    pub start_index: usize,
+    /// 連続する変更セル数。
+    pub len: usize,
+}
+
+/// Live-ASCII レンダラ実装（アスペクト比補正・3 カラーモード・手前優先合成・複数タイトルマスク回避対応）。
 #[derive(Debug, Clone)]
 pub struct LiveAsciiRenderer {
     config: RenderConfig,
     ramp: Vec<char>,
+    /// 等幅フォントセルの縦横比補正（幅 / 高さ。標準 1:2 等幅フォントなら 0.5）。
+    cell_aspect_ratio: f32,
 }
 
 impl LiveAsciiRenderer {
@@ -25,7 +39,22 @@ impl LiveAsciiRenderer {
         if ramp.is_empty() {
             ramp.push('#');
         }
-        Self { config, ramp }
+        Self {
+            config,
+            ramp,
+            cell_aspect_ratio: 0.5,
+        }
+    }
+
+    /// セル縦横比補正（幅 / 高さ）を上書きする（例: 8x8 正方グリフ表示なら `1.0`、8x16 等幅なら `0.5`）。
+    pub fn with_cell_aspect_ratio(mut self, ratio: f32) -> Self {
+        self.cell_aspect_ratio = ratio.clamp(0.25, 2.0);
+        self
+    }
+
+    /// 現在の `RenderConfig` を参照する。
+    pub const fn config(&self) -> &RenderConfig {
+        &self.config
     }
 
     /// RGB 輝度から ASCII 文字へマッピングする。
@@ -38,12 +67,58 @@ impl LiveAsciiRenderer {
         self.ramp[idx]
     }
 
+    /// 設定された `ColorMode` に応じて表示 RGB 色を変換する。
+    pub fn map_color(&self, rgb: [u8; 3]) -> [u8; 3] {
+        match self.config.color_mode {
+            ColorMode::Rgb => rgb,
+            ColorMode::Monochrome => {
+                let y = (0.2126 * f32::from(rgb[0])
+                    + 0.7152 * f32::from(rgb[1])
+                    + 0.0722 * f32::from(rgb[2]))
+                .round()
+                .clamp(0.0, 255.0) as u8;
+                [y, y, y]
+            }
+            ColorMode::ThemeTint => {
+                let y = 0.2126 * f32::from(rgb[0])
+                    + 0.7152 * f32::from(rgb[1])
+                    + 0.0722 * f32::from(rgb[2]);
+                let r = (y * 0.35).round().clamp(0.0, 255.0) as u8;
+                let g = (y * 0.90).round().clamp(0.0, 255.0) as u8;
+                let b = (y * 1.10).round().clamp(0.0, 255.0) as u8;
+                [r, g, b]
+            }
+        }
+    }
+
     /// 指定セル `(col, row)` がいずれかのイベントタイトル領域に含まれるか判定する。
     pub fn is_masked_by_title(&self, col: usize, row: usize) -> bool {
         self.config
             .title_masks
             .iter()
             .any(|mask| mask.contains(col, row))
+    }
+
+    /// アニメーションフレーム番号を指定して 1 フレーム分の `AsciiGrid` を生成する。
+    ///
+    /// - 複数人物を手前優先（面積の小さい順 → 大きい順）で合成
+    /// - 生成中 (`sprite: None`) はスキャンライン波紋付きシルエットプレースホルダーを描画
+    /// - すべてのイベントタイトル矩形マスク領域には ASCII 文字を描画しない
+    pub fn render_frame(&self, layers: &[RenderLayer<'_>], frame_index: u64) -> AsciiGrid {
+        let mut grid = AsciiGrid::blank(self.config.grid_width, self.config.grid_height);
+
+        // 奥から手前へ描画（Painter's Algorithm）: 面積の大きい手前の人物が上書きする
+        let mut ordered: Vec<&RenderLayer<'_>> = layers.iter().collect();
+        ordered.sort_by(|a, b| a.bbox.area().total_cmp(&b.bbox.area()));
+
+        for layer in ordered {
+            match layer.sprite {
+                Some(sprite) => self.draw_sprite(&mut grid, layer.bbox, sprite),
+                None => self.draw_placeholder(&mut grid, layer.bbox, frame_index),
+            }
+        }
+
+        grid
     }
 
     fn grid_bounds(&self, bbox: BoundingBox) -> Option<(usize, usize, usize, usize)> {
@@ -72,44 +147,85 @@ impl LiveAsciiRenderer {
         let Some((x0, y0, x1, y1)) = self.grid_bounds(bbox) else {
             return;
         };
-        let span_w = (x1 - x0) as f32;
-        let span_h = (y1 - y0) as f32;
+
+        // スプライトのアスペクト比とセル縦横比を考慮し、立ち絵が横に引き伸ばされないよう中央フィット
+        let box_cols = (x1 - x0) as f32;
+        let box_rows = (y1 - y0) as f32;
+        let sprite_aspect = sprite.width as f32 / sprite.height as f32;
+        let visual_box_w = box_cols * self.cell_aspect_ratio;
+        let visual_box_h = box_rows;
+
+        let (fit_cols, fit_rows) = if visual_box_w / visual_box_h > sprite_aspect {
+            let target_cols =
+                (visual_box_h * sprite_aspect / self.cell_aspect_ratio).clamp(1.0, box_cols);
+            (target_cols, box_rows)
+        } else {
+            let target_rows = (visual_box_w / sprite_aspect).clamp(1.0, box_rows);
+            (box_cols, target_rows)
+        };
+
+        let offset_col = (box_cols - fit_cols) * 0.5;
+        let offset_row = box_rows - fit_rows; // 足元揃え
 
         for row in y0..y1 {
+            let local_r = (row - y0) as f32 - offset_row;
+            if local_r < 0.0 || local_r >= fit_rows {
+                continue;
+            }
+            let v = (local_r + 0.5) / fit_rows;
+            let sy = ((v * sprite.height as f32).floor() as u32).min(sprite.height - 1);
+
             for col in x0..x1 {
                 if self.is_masked_by_title(col, row) {
                     continue;
                 }
-                let u = ((col - x0) as f32 + 0.5) / span_w;
-                let v = ((row - y0) as f32 + 0.5) / span_h;
+                let local_c = (col - x0) as f32 - offset_col;
+                if local_c < 0.0 || local_c >= fit_cols {
+                    continue;
+                }
+                let u = (local_c + 0.5) / fit_cols;
                 let sx = ((u * sprite.width as f32).floor() as u32).min(sprite.width - 1);
-                let sy = ((v * sprite.height as f32).floor() as u32).min(sprite.height - 1);
 
                 if let Some([r, g, b, a]) = sprite.pixel(sx, sy)
                     && a >= self.config.alpha_threshold
                 {
                     let ch = self.map_luminance_to_char([r, g, b]);
-                    grid.set(
-                        col,
-                        row,
-                        AsciiCell {
-                            ch,
-                            color: [r, g, b],
-                        },
-                    );
+                    let color = self.map_color([r, g, b]);
+                    grid.set(col, row, AsciiCell { ch, color });
                 }
             }
         }
     }
 
-    fn draw_placeholder(&self, grid: &mut AsciiGrid, bbox: BoundingBox) {
+    fn draw_placeholder(&self, grid: &mut AsciiGrid, bbox: BoundingBox, frame_index: u64) {
         let Some((x0, y0, x1, y1)) = self.grid_bounds(bbox) else {
             return;
         };
+        let span_w = (x1 - x0) as f32;
+        let span_h = (y1 - y0) as f32;
+
         for row in y0..y1 {
+            let v = ((row - y0) as f32 + 0.5) / span_h;
             for col in x0..x1 {
-                if !self.is_masked_by_title(col, row) {
-                    grid.set(col, row, PLACEHOLDER_CELL);
+                if self.is_masked_by_title(col, row) {
+                    continue;
+                }
+                let u = ((col - x0) as f32 + 0.5) / span_w;
+
+                // 頭部楕円 + ボディ台形の簡易人物シルエット
+                let in_head = {
+                    let dx = (u - 0.5) / 0.24;
+                    let dy = (v - 0.18) / 0.16;
+                    dx * dx + dy * dy <= 1.0
+                };
+                let in_body = v >= 0.32 && (u - 0.5).abs() <= (0.24 + (v - 0.32) * 0.22);
+
+                if in_head || in_body {
+                    let wave = ((row + frame_index as usize) / 2) % PLACEHOLDER_RAMP.len();
+                    let ch = PLACEHOLDER_RAMP[wave];
+                    let pulse = 110 + ((wave as u8) * 30);
+                    let color = self.map_color([pulse / 2, pulse, pulse.saturating_add(40)]);
+                    grid.set(col, row, AsciiCell { ch, color });
                 }
             }
         }
@@ -118,27 +234,13 @@ impl LiveAsciiRenderer {
 
 impl AsciiRenderer for LiveAsciiRenderer {
     fn render(&self, layers: &[RenderLayer<'_>]) -> AsciiGrid {
-        let mut grid = AsciiGrid::blank(self.config.grid_width, self.config.grid_height);
-
-        // 奥から手前へ描画（Painter's Algorithm）: 面積の大きい手前の人物が上書きする
-        let mut ordered: Vec<&RenderLayer<'_>> = layers.iter().collect();
-        ordered.sort_by(|a, b| a.bbox.area().total_cmp(&b.bbox.area()));
-
-        for layer in ordered {
-            match layer.sprite {
-                Some(sprite) => self.draw_sprite(&mut grid, layer.bbox, sprite),
-                None => self.draw_placeholder(&mut grid, layer.bbox),
-            }
-        }
-
-        grid
+        self.render_frame(layers, 0)
     }
 }
 
 /// 前フレームと現フレームの `AsciiGrid` を比較し、変化したセルのみを抽出する（差分更新用）。
 pub fn diff_grids(prev: &AsciiGrid, curr: &AsciiGrid) -> Vec<CellDiff> {
     if prev.width != curr.width || prev.height != curr.height {
-        // グリッドサイズ変更時は全セル更新として返す
         let mut all = Vec::with_capacity(curr.cells.len());
         for row in 0..curr.height {
             for col in 0..curr.width {
@@ -166,40 +268,172 @@ pub fn diff_grids(prev: &AsciiGrid, curr: &AsciiGrid) -> Vec<CellDiff> {
     diffs
 }
 
+/// 変化セル一覧を連続する 1 次元インデックス区間へ結合し、GPU バッファの差分転送回数を削減する。
+pub fn coalesce_dirty_ranges(diffs: &[CellDiff], grid_width: usize) -> Vec<DirtyRange> {
+    if diffs.is_empty() || grid_width == 0 {
+        return Vec::new();
+    }
+
+    let mut ranges: Vec<DirtyRange> = Vec::new();
+    let mut start = diffs[0].row * grid_width + diffs[0].col;
+    let mut len = 1_usize;
+
+    for diff in &diffs[1..] {
+        let idx = diff.row * grid_width + diff.col;
+        if idx == start + len {
+            len += 1;
+        } else {
+            ranges.push(DirtyRange {
+                start_index: start,
+                len,
+            });
+            start = idx;
+            len = 1;
+        }
+    }
+    ranges.push(DirtyRange {
+        start_index: start,
+        len,
+    });
+    ranges
+}
+
+/// ダブルバッファ形式で前フレームとの差分抽出を行うトラッカー。
+#[derive(Debug, Clone)]
+pub struct AsciiDiffTracker {
+    prev: AsciiGrid,
+}
+
+impl AsciiDiffTracker {
+    /// 指定グリッドサイズで空白初期化されたトラッカーを作成する。
+    pub fn new(width: usize, height: usize) -> Self {
+        Self {
+            prev: AsciiGrid::blank(width, height),
+        }
+    }
+
+    /// 新フレームを受け取り、前フレームからの差分セルと連続区間を返しつつ内部バッファを更新する。
+    pub fn update(&mut self, curr: AsciiGrid) -> (Vec<CellDiff>, Vec<DirtyRange>) {
+        let diffs = diff_grids(&self.prev, &curr);
+        let ranges = coalesce_dirty_ranges(&diffs, curr.width);
+        self.prev = curr;
+        (diffs, ranges)
+    }
+
+    /// 最新の `AsciiGrid` を参照する。
+    pub const fn current(&self) -> &AsciiGrid {
+        &self.prev
+    }
+}
+
+/// 24-bit TrueColor ANSI エスケープシーケンス付きのターミナル表示文字列を生成する。
+pub fn format_ansi_frame(grid: &AsciiGrid) -> String {
+    let mut out = String::with_capacity(grid.width * grid.height * 4);
+    out.push_str("\x1b[H");
+    let mut last_color: Option<[u8; 3]> = None;
+
+    for row in 0..grid.height {
+        for col in 0..grid.width {
+            let cell = grid.cells[row * grid.width + col];
+            if cell.ch == ' ' {
+                if last_color.is_some() {
+                    out.push_str("\x1b[0m");
+                    last_color = None;
+                }
+                out.push(' ');
+            } else {
+                if last_color != Some(cell.color) {
+                    let [r, g, b] = cell.color;
+                    let _ = write!(out, "\x1b[38;2;{r};{g};{b}m");
+                    last_color = Some(cell.color);
+                }
+                out.push(cell.ch);
+            }
+        }
+        if last_color.is_some() {
+            out.push_str("\x1b[0m");
+            last_color = None;
+        }
+        if row + 1 < grid.height {
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// 色情報を除いたプレーンテキスト表現（テスト・スナップショット確認用）。
+pub fn format_plain_text(grid: &AsciiGrid) -> String {
+    let mut out = String::with_capacity((grid.width + 1) * grid.height);
+    for row in 0..grid.height {
+        for col in 0..grid.width {
+            out.push(grid.cells[row * grid.width + col].ch);
+        }
+        if row + 1 < grid.height {
+            out.push('\n');
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use asciikai_core::TitleMask;
 
     use super::*;
 
-    fn solid_sprite(rgba: [u8; 4]) -> RgbaImage {
-        RgbaImage::new(2, 2, rgba.repeat(4)).unwrap()
+    fn solid_sprite(w: u32, h: u32, rgba: [u8; 4]) -> RgbaImage {
+        RgbaImage::new(w, h, rgba.repeat((w * h) as usize)).unwrap()
     }
 
     #[test]
-    fn title_mask_keeps_cells_blank() {
+    fn title_mask_keeps_cells_blank_for_both_sprites_and_placeholders() {
+        let masks = vec![
+            TitleMask {
+                x: 2,
+                y: 1,
+                width: 5,
+                height: 2,
+            },
+            TitleMask {
+                x: 1,
+                y: 7,
+                width: 8,
+                height: 2,
+            },
+        ];
         let cfg = RenderConfig {
             grid_width: 10,
             grid_height: 10,
             ascii_ramp: " .#".to_string(),
             alpha_threshold: 32,
-            title_masks: vec![TitleMask {
-                x: 2,
-                y: 2,
-                width: 4,
-                height: 3,
-            }],
+            title_masks: masks.clone(),
             ..RenderConfig::default()
         };
-        let renderer = LiveAsciiRenderer::new(cfg);
-        let sprite = solid_sprite([255, 255, 255, 255]);
-        let grid = renderer.render(&[RenderLayer {
-            bbox: BoundingBox::new(0.0, 0.0, 1.0, 1.0),
-            sprite: Some(&sprite),
-        }]);
+        let renderer = LiveAsciiRenderer::new(cfg).with_cell_aspect_ratio(1.0);
+        let sprite = solid_sprite(4, 4, [255, 255, 255, 255]);
 
-        assert_eq!(grid.get(3, 3), Some(AsciiCell::BLANK));
-        assert_eq!(grid.get(0, 0).unwrap().ch, '#');
+        // 本立ち絵でもプレースホルダーでも複数タイトルマスク内は必ず BLANK
+        for layers in [
+            vec![RenderLayer {
+                bbox: BoundingBox::new(0.0, 0.0, 1.0, 1.0),
+                sprite: Some(&sprite),
+            }],
+            vec![RenderLayer {
+                bbox: BoundingBox::new(0.0, 0.0, 1.0, 1.0),
+                sprite: None,
+            }],
+        ] {
+            let grid = renderer.render_frame(&layers, 3);
+            for mask in &masks {
+                for row in mask.y..(mask.y + mask.height) {
+                    for col in mask.x..(mask.x + mask.width) {
+                        assert_eq!(grid.get(col, row), Some(AsciiCell::BLANK));
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -212,12 +446,11 @@ mod tests {
             title_masks: vec![],
             ..RenderConfig::default()
         };
-        let renderer = LiveAsciiRenderer::new(cfg);
+        let renderer = LiveAsciiRenderer::new(cfg).with_cell_aspect_ratio(1.0);
 
-        let bg_sprite = solid_sprite([128, 128, 128, 255]); // '.'
-        let fg_sprite = solid_sprite([255, 255, 255, 255]); // '#'
+        let bg_sprite = solid_sprite(4, 4, [128, 128, 128, 255]); // '.'
+        let fg_sprite = solid_sprite(4, 4, [255, 255, 255, 255]); // '#'
 
-        // あえて手前（面積大）を先頭に渡しても、手前が勝つことを確認
         let grid = renderer.render(&[
             RenderLayer {
                 bbox: BoundingBox::new(0.0, 0.0, 0.8, 0.8),
@@ -243,9 +476,9 @@ mod tests {
             title_masks: vec![],
             ..RenderConfig::default()
         };
-        let renderer = LiveAsciiRenderer::new(cfg);
-        let bg = solid_sprite([255, 255, 255, 255]);
-        let transparent_fg = solid_sprite([0, 0, 0, 0]);
+        let renderer = LiveAsciiRenderer::new(cfg).with_cell_aspect_ratio(1.0);
+        let bg = solid_sprite(2, 2, [255, 255, 255, 255]);
+        let transparent_fg = solid_sprite(2, 2, [0, 0, 0, 0]);
 
         let grid = renderer.render(&[
             RenderLayer {
@@ -262,30 +495,121 @@ mod tests {
     }
 
     #[test]
-    fn diff_grids_returns_only_changed_cells() {
-        let mut prev = AsciiGrid::blank(4, 4);
-        let mut curr = AsciiGrid::blank(4, 4);
-        prev.set(
-            1,
-            1,
-            AsciiCell {
-                ch: '.',
-                color: [10, 10, 10],
-            },
-        );
+    fn color_modes_and_aspect_ratio_fit_work_correctly() {
+        let mono_cfg = RenderConfig {
+            grid_width: 20,
+            grid_height: 10,
+            color_mode: ColorMode::Monochrome,
+            title_masks: vec![],
+            ..RenderConfig::default()
+        };
+        let mono = LiveAsciiRenderer::new(mono_cfg);
+        let mapped = mono.map_color([255, 0, 0]);
+        assert_eq!(mapped[0], mapped[1]);
+        assert_eq!(mapped[1], mapped[2]);
+
+        let tint_cfg = RenderConfig {
+            color_mode: ColorMode::ThemeTint,
+            ..RenderConfig::default()
+        };
+        let tint = LiveAsciiRenderer::new(tint_cfg);
+        let tc = tint.map_color([200, 200, 200]);
+        assert!(tc[2] >= tc[1] && tc[1] >= tc[0]);
+
+        // 縦長立ち絵 (1:2) を広い横長枠 (20x10) に描いた際、左右に余白を残して縦横比を維持する
+        let tall_sprite = solid_sprite(16, 32, [255, 255, 255, 255]);
+        let grid = mono.render(&[RenderLayer {
+            bbox: BoundingBox::new(0.0, 0.0, 1.0, 1.0),
+            sprite: Some(&tall_sprite),
+        }]);
+        assert_eq!(grid.get(0, 5), Some(AsciiCell::BLANK));
+        assert_ne!(grid.get(10, 5), Some(AsciiCell::BLANK));
+    }
+
+    #[test]
+    fn diff_grids_and_dirty_range_coalescing() {
+        let mut tracker = AsciiDiffTracker::new(6, 2);
+        let mut curr = AsciiGrid::blank(6, 2);
         curr.set(
             1,
-            1,
+            0,
             AsciiCell {
                 ch: '#',
                 color: [255, 255, 255],
             },
         );
+        curr.set(
+            2,
+            0,
+            AsciiCell {
+                ch: '#',
+                color: [255, 255, 255],
+            },
+        );
+        curr.set(
+            4,
+            1,
+            AsciiCell {
+                ch: '@',
+                color: [100, 200, 255],
+            },
+        );
 
-        let diffs = diff_grids(&prev, &curr);
-        assert_eq!(diffs.len(), 1);
-        assert_eq!(diffs[0].col, 1);
-        assert_eq!(diffs[0].row, 1);
-        assert_eq!(diffs[0].cell.ch, '#');
+        let (diffs, ranges) = tracker.update(curr.clone());
+        assert_eq!(diffs.len(), 3);
+        assert_eq!(
+            ranges,
+            vec![
+                DirtyRange {
+                    start_index: 1,
+                    len: 2
+                },
+                DirtyRange {
+                    start_index: 10,
+                    len: 1
+                }
+            ]
+        );
+
+        // 同一フレーム再投入時は差分 0
+        let (diffs2, ranges2) = tracker.update(curr);
+        assert!(diffs2.is_empty());
+        assert!(ranges2.is_empty());
+    }
+
+    #[test]
+    fn render_four_persons_at_160x60_meets_realtime_budget() {
+        let cfg = RenderConfig::default();
+        let renderer = LiveAsciiRenderer::new(cfg);
+        let sprite = solid_sprite(64, 128, [220, 180, 140, 255]);
+        let layers = vec![
+            RenderLayer {
+                bbox: BoundingBox::new(0.05, 0.10, 0.25, 0.80),
+                sprite: Some(&sprite),
+            },
+            RenderLayer {
+                bbox: BoundingBox::new(0.30, 0.15, 0.22, 0.72),
+                sprite: Some(&sprite),
+            },
+            RenderLayer {
+                bbox: BoundingBox::new(0.55, 0.20, 0.18, 0.60),
+                sprite: Some(&sprite),
+            },
+            RenderLayer {
+                bbox: BoundingBox::new(0.76, 0.25, 0.15, 0.50),
+                sprite: Some(&sprite),
+            },
+        ];
+
+        let t0 = Instant::now();
+        let grid = renderer.render_frame(&layers, 1);
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(
+            elapsed_ms < 15.0,
+            "160x60 4-person render took {elapsed_ms:.2}ms"
+        );
+        let ansi = format_ansi_frame(&grid);
+        assert!(ansi.contains("\x1b[38;2;"));
+        assert!(!format_plain_text(&grid).trim().is_empty());
     }
 }
