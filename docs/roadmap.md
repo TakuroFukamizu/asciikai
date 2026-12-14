@@ -103,3 +103,15 @@
 **完了条件（DoD）**:
 - 連続稼働テスト（例: 1 時間以上）でメモリリーク・フレーム落ち・Redis/API エラーによる停止が発生しない。
 - README・設定例・トラブルシューティングが展示運用できる水準で整備されている。
+
+---
+
+## Post-Phase 5: 実機検証改善・リアルタイム動作同期・近距離トラッキング安定化（完了）
+
+**対象クレート**: 全クレート  
+**関連 ADR**: [ADR-0004: YOLO11n-pose ＋ 純粋 Rust 2D 逆 LBS によるリアルタイム動作同期](adr/0004-2d-pose-lbs-motion-sync.md)  
+**実装結果レポート**: [docs/reports/post-phase-5-live-and-pose-sync-report.md](reports/post-phase-5-live-and-pose-sync-report.md)
+
+- [x] 実機カメラ・Nano Banana 3 実 API (`v1beta/models/gemini-nano-banana-3:generateContent`) 適合、生成中バナー／課金エラーバナー、テーマ連動 Live-ASCII 背景、透過余白トリミング＋上半身実スケール追従（PR #6〜#9）
+- [x] `YOLO11n-pose` 単一パス 17 関節検出＋`OneEuroFilter` スムージング＋純粋 Rust 10 ボーン 2D 逆 LBS による頭・体幹・手足のリアルタイム動作同期（PR #10）
+- [x] 顔の剛体保護（ポーズ歪み解消）・基準骨格水平対称保証・近距離顔アップ時の ByteTrack Stage 2 低信頼度救済＆短時間描画保持（PR #11）
