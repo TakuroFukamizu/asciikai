@@ -15,15 +15,16 @@
 
 ---
 
-## Phase 1: カメラ取得 ＋ YOLO 検出 ＋ ByteTrack プロトタイプ
+## Phase 1: カメラ取得 ＋ YOLO 検出 ＋ ByteTrack プロトタイプ（完了）
 
-**対象クレート**: `asciikai-vision`, `asciikai-app`
+**対象クレート**: `asciikai-core`, `asciikai-vision`, `asciikai-app`  
+**実装結果レポート**: [docs/reports/phase-1-report.md](reports/phase-1-report.md)
 
-- [ ] `nokhwa` によるカメラフレーム取得（およびデバッグ用の動画/静止画ファイル入力対応）
-- [ ] `ort` を用いた YOLO ONNX 推論パイプラインの実装
-- [ ] バウンディングボックス面積順での上位 1〜4 人フィルタリング統合
-- [ ] ByteTrack 相当（カルマンフィルタ＋二段階 Hungarian / IoU マッチング）の実装
-- [ ] 30fps での安定動作・検出ログ出力確認
+- [x] `nokhwa` によるカメラフレーム取得（およびデバッグ用の動画/静止画ファイル入力対応）
+- [x] `ort` を用いた YOLO ONNX 推論パイプラインの実装
+- [x] バウンディングボックス面積順での上位 1〜4 人フィルタリング統合
+- [x] ByteTrack 相当（カルマンフィルタ＋二段階 Hungarian / IoU マッチング）の実装
+- [x] 30fps での安定動作・検出ログ出力確認
 
 **完了条件（DoD）**:
 - カメラまたはサンプル映像から最大 4 人の手前優先検出と安定トラック ID 維持ができる。

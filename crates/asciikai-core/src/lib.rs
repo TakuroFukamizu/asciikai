@@ -9,10 +9,11 @@ pub mod traits;
 pub mod types;
 
 pub use config::{
-    AppConfig, GenerationConfig, ReIdConfig, RenderConfig, ThemePreset, ThinkingLevel,
+    AppConfig, CameraConfig, ColorMode, DetectionConfig, GenerationConfig, ReIdConfig, RedisConfig,
+    RenderConfig, ThemeCatalog, ThemePreset, ThinkingLevel, TrackingConfig,
 };
 pub use error::{CoreError, Result};
 pub use types::{
-    AsciiCell, AsciiGrid, BoundingBox, CellDiff, Detection, Embedding, PersonId, PersonRecord,
-    RgbaImage, TitleMask, Track, TrackId,
+    AsciiCell, AsciiGrid, BoundingBox, CellDiff, Detection, Embedding, Frame, PersonId,
+    PersonRecord, RgbaImage, TitleMask, Track, TrackId, TrackState,
 };

@@ -1,9 +1,11 @@
 //! パイプライン全体で共有されるドメイン型定義。
 
+use serde::{Deserialize, Serialize};
+
 use crate::error::{CoreError, Result};
 
 /// 永続的な個体識別子（Redis キー `asciikai:person:{id}` の `{id}`）。
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PersonId(pub String);
 
 impl PersonId {
@@ -19,11 +21,22 @@ impl PersonId {
 }
 
 /// 短期トラッカー（ByteTrack 等）が割り当てる一時トラック ID。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TrackId(pub u64);
 
+/// 短期トラックのライフサイクル状態。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TrackState {
+    /// 現フレームで検出と一致し、正常に追跡中。
+    Tracked,
+    /// 一時的に検出欠損中（`max_lost_frames` 以内なら復帰可能）。
+    Lost,
+    /// 追跡終了済み。
+    Removed,
+}
+
 /// 正規化座標 (`0.0..=1.0`) で表現されたバウンディングボックス。
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct BoundingBox {
     /// 左上 X 座標（正規化）。
     pub x: f32,
@@ -65,6 +78,20 @@ impl BoundingBox {
         }
     }
 
+    /// `[0.0, 1.0]` 範囲へクランプしたバウンディングボックスを返す。
+    pub fn clamped(&self) -> Self {
+        let x1 = self.x.clamp(0.0, 1.0);
+        let y1 = self.y.clamp(0.0, 1.0);
+        let x2 = (self.x + self.width).clamp(x1, 1.0);
+        let y2 = (self.y + self.height).clamp(y1, 1.0);
+        Self {
+            x: x1,
+            y: y1,
+            width: x2 - x1,
+            height: y2 - y1,
+        }
+    }
+
     /// 2 つのバウンディングボックス間の IoU (Intersection over Union) を算出する。
     pub fn iou(&self, other: &Self) -> f32 {
         let x1 = self.x.max(other.x);
@@ -86,7 +113,7 @@ impl BoundingBox {
 }
 
 /// 人物検出器（YOLO 等）の 1 件の検出結果。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Detection {
     /// 検出された人物の正規化バウンディングボックス。
     pub bbox: BoundingBox,
@@ -95,7 +122,7 @@ pub struct Detection {
 }
 
 /// 短期トラッカーが維持する追跡中の人物状態。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Track {
     /// 短期トラック ID。
     pub track_id: TrackId,
@@ -110,7 +137,7 @@ pub struct Track {
 }
 
 /// L2 正規化を前提とした特徴ベクトル（顔 embedding / 軽量 body embedding）。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Embedding(pub Vec<f32>);
 
 impl Embedding {
@@ -213,10 +240,49 @@ impl RgbaImage {
             self.pixels[idx + 3],
         ])
     }
+
+    /// 正規化バウンディングボックス領域をクロップして新しい `RgbaImage` を返す。
+    pub fn crop_normalized(&self, bbox: BoundingBox) -> Result<Self> {
+        if self.width == 0 || self.height == 0 {
+            return Err(CoreError::InvalidImage(
+                "cannot crop an empty image".to_string(),
+            ));
+        }
+        let clamped = bbox.clamped();
+        let x0 = ((clamped.x * self.width as f32).floor() as u32).min(self.width - 1);
+        let y0 = ((clamped.y * self.height as f32).floor() as u32).min(self.height - 1);
+        let x1 = (((clamped.x + clamped.width) * self.width as f32).ceil() as u32)
+            .clamp(x0 + 1, self.width);
+        let y1 = (((clamped.y + clamped.height) * self.height as f32).ceil() as u32)
+            .clamp(y0 + 1, self.height);
+
+        let out_w = x1 - x0;
+        let out_h = y1 - y0;
+        let mut out = Vec::with_capacity((out_w as usize) * (out_h as usize) * 4);
+
+        for y in y0..y1 {
+            let row_start = ((y as usize) * (self.width as usize) + (x0 as usize)) * 4;
+            let row_end = row_start + (out_w as usize) * 4;
+            out.extend_from_slice(&self.pixels[row_start..row_end]);
+        }
+
+        Self::new(out_w, out_h, out)
+    }
+}
+
+/// タイムスタンプと連番が付与された 1 フレーム。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Frame {
+    /// フレーム連番（0 始まり）。
+    pub index: u64,
+    /// 取得時刻（Unix epoch ミリ秒）。
+    pub timestamp_ms: i64,
+    /// RGBA8 画像データ。
+    pub image: RgbaImage,
 }
 
 /// イベントタイトル領域を表す矩形マスク（ASCII グリッド座標）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TitleMask {
     /// 左上列インデックス。
     pub x: usize,
@@ -236,7 +302,7 @@ impl TitleMask {
 }
 
 /// ASCII 描画グリッドの 1 セル。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AsciiCell {
     /// 表示する文字。
     pub ch: char,
@@ -291,7 +357,7 @@ impl AsciiGrid {
 }
 
 /// 前フレームから変化した 1 セル分の差分情報。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CellDiff {
     /// 列インデックス。
     pub col: usize,
@@ -310,7 +376,6 @@ mod tests {
         let a = BoundingBox::new(0.0, 0.0, 0.5, 0.5);
         let b = BoundingBox::new(0.25, 0.25, 0.5, 0.5);
         assert!((a.area() - 0.25).abs() < 1e-6);
-        // intersection = 0.25 * 0.25 = 0.0625, union = 0.25 + 0.25 - 0.0625 = 0.4375
         assert!((a.iou(&b) - (0.0625 / 0.4375)).abs() < 1e-6);
     }
 
@@ -335,5 +400,22 @@ mod tests {
         assert!(mask.contains(29, 5));
         assert!(!mask.contains(30, 2));
         assert!(!mask.contains(10, 6));
+    }
+
+    #[test]
+    fn rgba_crop_normalized_extracts_subregion() {
+        let mut pixels = Vec::new();
+        for y in 0..4_u8 {
+            for x in 0..4_u8 {
+                pixels.extend_from_slice(&[x * 50, y * 50, 100, 255]);
+            }
+        }
+        let img = RgbaImage::new(4, 4, pixels).unwrap();
+        let crop = img
+            .crop_normalized(BoundingBox::new(0.5, 0.5, 0.5, 0.5))
+            .unwrap();
+        assert_eq!(crop.width, 2);
+        assert_eq!(crop.height, 2);
+        assert_eq!(crop.pixel(0, 0), Some([100, 100, 100, 255]));
     }
 }
