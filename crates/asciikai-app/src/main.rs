@@ -1,28 +1,32 @@
 //! `asciikai-app` — Live-ASCII メディアアート作品のバイナリエントリポイント。
 //!
-//! Phase 3 では、Vision + ByteTrack + ReID + Redis 耐障害ストアに加え、
-//! Nano Banana 3 非同期立ち絵生成・透過 PNG キャッシュ・プレースホルダー遷移を統合する。
+//! Phase 4 では、Vision + ByteTrack + ReID + Redis + Nano Banana 3 非同期生成に加え、
+//! 強化された Live-ASCII レンダラ（アスペクト比補正・複数タイトルマスク・プレースホルダーアニメーション・
+//! 差分更新）と `winit`/`wgpu` ネイティブ表示／ANSI ターミナル表示／ヘッドレス表示を統合する。
+
+mod display;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use asciikai_core::traits::{
-    AsciiRenderer, FeatureExtractor, FrameSource, GenerationInput, PersonDetector, PersonStore,
-    RenderLayer, Tracker,
+    FeatureExtractor, FrameSource, GenerationInput, PersonDetector, PersonStore, RenderLayer,
+    Tracker,
 };
 use asciikai_core::{AppConfig, CoreError, Result, ThemeCatalog};
 use asciikai_gen::{
     AsyncTachieClient, GenerationManager, NanoBananaClient, SyntheticTachieClient,
     build_tachie_prompt,
 };
-use asciikai_render::{LiveAsciiRenderer, diff_grids};
+use asciikai_render::{AsciiDiffTracker, LiveAsciiRenderer};
 use asciikai_store::{RedisKeys, ResilientPersonStore};
 use asciikai_vision::{
     ByteTracker, DeterministicFeatureExtractor, ImageSequenceFrameSource, OnnxFeatureExtractor,
     ReIdCoordinator, ReIdEvent, SyntheticColorDetector, SyntheticFrameSource, YoloOnnxDetector,
 };
 use clap::{Parser, ValueEnum};
+use display::{CellInstanceBuffer, DisplayMode, present_terminal_frame, run_wgpu_window};
 use tracing::{info, warn};
 
 /// 映像入力ソース種別。
@@ -55,7 +59,13 @@ struct Cli {
     /// `--source image` 指定時の画像ファイルまたはディレクトリパス。
     #[arg(long)]
     input: Option<PathBuf>,
-    /// 処理フレーム数。
+    /// 表示バックエンド（`wgpu` / `terminal` / `headless`）。
+    #[arg(long, value_enum, default_value_t = DisplayMode::Headless)]
+    display: DisplayMode,
+    /// `wgpu` 表示時にフルスクリーン（プロジェクター投影向け）で起動する。
+    #[arg(long, default_value_t = false)]
+    fullscreen: bool,
+    /// 処理フレーム数（`0` は無制限、`wgpu` 表示時のデフォルト用途）。
     #[arg(long, default_value_t = 30)]
     frames: u64,
     /// 追跡する最大人数（手前優先、1〜4人）。
@@ -200,6 +210,7 @@ struct PipelineStats {
     avg_detect_ms: f64,
     avg_track_ms: f64,
     avg_reid_ms: f64,
+    avg_render_ms: f64,
     avg_total_ms: f64,
     last_track_count: usize,
     new_persons: usize,
@@ -208,6 +219,7 @@ struct PipelineStats {
     api_succeeded: usize,
     cache_hits: usize,
     total_diff_cells: usize,
+    gpu_diff_bytes_ratio: f64,
 }
 
 fn now_epoch_ms() -> i64 {
@@ -217,62 +229,104 @@ fn now_epoch_ms() -> i64 {
         .unwrap_or(0)
 }
 
-struct PipelineComponents<'a> {
+/// 1 フレーム単位で実行可能な統合パイプラインエンジン。
+struct LivePipeline<'a> {
     source: &'a mut dyn FrameSource,
     detector: &'a mut dyn PersonDetector,
     extractor: &'a mut dyn FeatureExtractor,
     store: &'a mut dyn PersonStore,
-    tachie_client: Arc<dyn AsyncTachieClient>,
+    tracker: ByteTracker,
+    reid: ReIdCoordinator,
+    gen_manager: GenerationManager,
+    renderer: LiveAsciiRenderer,
+    diff_tracker: AsciiDiffTracker,
+    gpu_mirror: CellInstanceBuffer,
+    base_ts_ms: i64,
+    frame_step_ms: i64,
+    frame_index: u64,
+    sum_detect_ms: f64,
+    sum_track_ms: f64,
+    sum_reid_ms: f64,
+    sum_render_ms: f64,
+    sum_total_ms: f64,
+    last_track_count: usize,
+    new_persons: usize,
+    reidentified_persons: usize,
+    total_diff_cells: usize,
+    total_uploaded_bytes: usize,
 }
 
-async fn run_pipeline_with_generation(
-    cfg: &AppConfig,
-    comp: PipelineComponents<'_>,
-    frames: u64,
-    yield_per_frame: bool,
-) -> Result<PipelineStats> {
-    let mut tracker = ByteTracker::new(cfg.tracking.clone(), cfg.detection.max_persons);
-    let mut reid = ReIdCoordinator::new(
-        cfg.reid.clone(),
-        cfg.detection.min_confidence,
-        cfg.redis.max_candidates,
-        cfg.generation.include_body_crop,
-    );
-    let mut gen_manager = GenerationManager::new(
-        comp.tachie_client,
-        cfg.generation.max_concurrent_generations,
-        cfg.generation.max_generations_per_session,
-    );
-    let renderer = LiveAsciiRenderer::new(cfg.render.clone());
-    let mut prev_grid = renderer.render(&[]);
+impl<'a> LivePipeline<'a> {
+    fn new(
+        cfg: &AppConfig,
+        source: &'a mut dyn FrameSource,
+        detector: &'a mut dyn PersonDetector,
+        extractor: &'a mut dyn FeatureExtractor,
+        store: &'a mut dyn PersonStore,
+        tachie_client: Arc<dyn AsyncTachieClient>,
+    ) -> Self {
+        let tracker = ByteTracker::new(cfg.tracking.clone(), cfg.detection.max_persons);
+        let reid = ReIdCoordinator::new(
+            cfg.reid.clone(),
+            cfg.detection.min_confidence,
+            cfg.redis.max_candidates,
+            cfg.generation.include_body_crop,
+        );
+        let gen_manager = GenerationManager::new(
+            tachie_client,
+            cfg.generation.max_concurrent_generations,
+            cfg.generation.max_generations_per_session,
+        );
+        let renderer = LiveAsciiRenderer::new(cfg.render.clone());
+        let diff_tracker = AsciiDiffTracker::new(cfg.render.grid_width, cfg.render.grid_height);
+        let gpu_mirror = CellInstanceBuffer::new(cfg.render.grid_width, cfg.render.grid_height);
+        let frame_step_ms = (1000 / cfg.camera.target_fps.max(1)) as i64;
 
-    let mut sum_detect_ms = 0.0_f64;
-    let mut sum_track_ms = 0.0_f64;
-    let mut sum_reid_ms = 0.0_f64;
-    let mut sum_total_ms = 0.0_f64;
-    let mut last_track_count = 0_usize;
-    let mut new_persons = 0_usize;
-    let mut reidentified_persons = 0_usize;
-    let mut total_diff_cells = 0_usize;
+        Self {
+            source,
+            detector,
+            extractor,
+            store,
+            tracker,
+            reid,
+            gen_manager,
+            renderer,
+            diff_tracker,
+            gpu_mirror,
+            base_ts_ms: now_epoch_ms(),
+            frame_step_ms,
+            frame_index: 0,
+            sum_detect_ms: 0.0,
+            sum_track_ms: 0.0,
+            sum_reid_ms: 0.0,
+            sum_render_ms: 0.0,
+            sum_total_ms: 0.0,
+            last_track_count: 0,
+            new_persons: 0,
+            reidentified_persons: 0,
+            total_diff_cells: 0,
+            total_uploaded_bytes: 0,
+        }
+    }
 
-    let base_ts = now_epoch_ms();
-    let frame_step_ms = (1000 / cfg.camera.target_fps.max(1)) as i64;
-
-    for frame_idx in 0..frames {
+    /// 1 フレーム分を実行し、差分セル一覧を返す。
+    fn step(&mut self) -> Result<Vec<asciikai_core::CellDiff>> {
         let t0 = Instant::now();
-        let frame = comp.source.next_frame()?;
+        let frame = self.source.next_frame()?;
 
         let t_det = Instant::now();
-        let detections = comp.detector.detect(&frame)?;
+        let detections = self.detector.detect(&frame)?;
         let detect_ms = t_det.elapsed().as_secs_f64() * 1000.0;
 
         let t_trk = Instant::now();
-        let mut tracks = tracker.update(&detections);
+        let mut tracks = self.tracker.update(&detections);
         let track_ms = t_trk.elapsed().as_secs_f64() * 1000.0;
 
         let t_reid = Instant::now();
-        let ts_ms = base_ts + (frame_idx as i64) * frame_step_ms;
-        let events = reid.process_frame(&frame, &mut tracks, ts_ms, comp.extractor, comp.store)?;
+        let ts_ms = self.base_ts_ms + (self.frame_index as i64) * self.frame_step_ms;
+        let events =
+            self.reid
+                .process_frame(&frame, &mut tracks, ts_ms, self.extractor, self.store)?;
         for ev in events {
             match ev {
                 ReIdEvent::NewPerson {
@@ -281,9 +335,9 @@ async fn run_pipeline_with_generation(
                     face_crop_jpeg,
                     body_crop_jpeg,
                 } => {
-                    new_persons += 1;
-                    tracker.assign_person_id(track_id, person_id.clone());
-                    let status = gen_manager.submit_if_needed(GenerationInput {
+                    self.new_persons += 1;
+                    self.tracker.assign_person_id(track_id, person_id.clone());
+                    let status = self.gen_manager.submit_if_needed(GenerationInput {
                         person_id: person_id.clone(),
                         face_crop_jpeg,
                         body_crop_jpeg,
@@ -301,12 +355,12 @@ async fn run_pipeline_with_generation(
                     score,
                     has_tachie,
                 } => {
-                    reidentified_persons += 1;
-                    tracker.assign_person_id(track_id, person_id.clone());
+                    self.reidentified_persons += 1;
+                    self.tracker.assign_person_id(track_id, person_id.clone());
                     if has_tachie
-                        && let Some(rec) = comp.store.get_person(&person_id)?
+                        && let Some(rec) = self.store.get_person(&person_id)?
                         && let Some(png) = rec.tachie_png
-                        && let Err(err) = gen_manager.hydrate_from_cache(&person_id, png)
+                        && let Err(err) = self.gen_manager.hydrate_from_cache(&person_id, png)
                     {
                         warn!(person_id = person_id.as_str(), error = %err, "failed to hydrate cached PNG");
                     }
@@ -323,65 +377,76 @@ async fn run_pipeline_with_generation(
         }
         let reid_ms = t_reid.elapsed().as_secs_f64() * 1000.0;
 
-        // 非同期生成の完了をノンブロッキングで回収し Redis / Store へキャッシュ保存
-        for (pid, png_bytes) in gen_manager.poll_completed() {
-            if let Err(err) = comp.store.save_tachie(&pid, png_bytes) {
+        for (pid, png_bytes) in self.gen_manager.poll_completed() {
+            if let Err(err) = self.store.save_tachie(&pid, png_bytes) {
                 warn!(person_id = pid.as_str(), error = %err, "failed to persist generated tachie");
             }
         }
 
-        // 生成中は sprite = None（プレースホルダー描画）、完了後は本立ち絵を描画
+        let t_rnd = Instant::now();
         let layers: Vec<RenderLayer<'_>> = tracks
             .iter()
             .map(|t| {
                 let sprite = t
                     .person_id
                     .as_ref()
-                    .and_then(|pid| gen_manager.sprite_for(pid));
+                    .and_then(|pid| self.gen_manager.sprite_for(pid));
                 RenderLayer {
                     bbox: t.bbox,
                     sprite,
                 }
             })
             .collect();
-        let grid = renderer.render(&layers);
-        let diffs = diff_grids(&prev_grid, &grid);
-        prev_grid = grid;
+        let grid = self.renderer.render_frame(&layers, self.frame_index);
+        let (diffs, _ranges) = self.diff_tracker.update(grid);
+        let uploaded_ranges = self.gpu_mirror.apply_diffs(&diffs);
+        for range in uploaded_ranges {
+            let (_off, bytes) = self.gpu_mirror.range_bytes(range);
+            self.total_uploaded_bytes += bytes.len();
+        }
+        let render_ms = t_rnd.elapsed().as_secs_f64() * 1000.0;
 
         let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        sum_detect_ms += detect_ms;
-        sum_track_ms += track_ms;
-        sum_reid_ms += reid_ms;
-        sum_total_ms += total_ms;
-        last_track_count = tracks.len();
-        total_diff_cells += diffs.len();
+        self.sum_detect_ms += detect_ms;
+        self.sum_track_ms += track_ms;
+        self.sum_reid_ms += reid_ms;
+        self.sum_render_ms += render_ms;
+        self.sum_total_ms += total_ms;
+        self.last_track_count = tracks.len();
+        self.total_diff_cells += diffs.len();
+        self.frame_index += 1;
 
-        if yield_per_frame {
-            tokio::task::yield_now().await;
+        Ok(diffs)
+    }
+
+    fn flush_completed_generations(&mut self) {
+        for (pid, png_bytes) in self.gen_manager.poll_completed() {
+            let _ = self.store.save_tachie(&pid, png_bytes);
         }
     }
 
-    // テスト・プロトタイプ終了時に完了済みジョブを最終回収
-    tokio::time::sleep(Duration::from_millis(40)).await;
-    for (pid, png_bytes) in gen_manager.poll_completed() {
-        let _ = comp.store.save_tachie(&pid, png_bytes);
-    }
+    fn stats(&self) -> PipelineStats {
+        let denom = self.frame_index.max(1) as f64;
+        let full_frame_bytes = self.gpu_mirror.as_bytes().len().max(1) as f64;
+        let gpu_diff_bytes_ratio = self.total_uploaded_bytes as f64 / (full_frame_bytes * denom);
 
-    let denom = frames.max(1) as f64;
-    Ok(PipelineStats {
-        frames_processed: frames,
-        avg_detect_ms: sum_detect_ms / denom,
-        avg_track_ms: sum_track_ms / denom,
-        avg_reid_ms: sum_reid_ms / denom,
-        avg_total_ms: sum_total_ms / denom,
-        last_track_count,
-        new_persons,
-        reidentified_persons,
-        api_submitted: gen_manager.total_submitted(),
-        api_succeeded: gen_manager.total_succeeded(),
-        cache_hits: gen_manager.total_cache_hits(),
-        total_diff_cells,
-    })
+        PipelineStats {
+            frames_processed: self.frame_index,
+            avg_detect_ms: self.sum_detect_ms / denom,
+            avg_track_ms: self.sum_track_ms / denom,
+            avg_reid_ms: self.sum_reid_ms / denom,
+            avg_render_ms: self.sum_render_ms / denom,
+            avg_total_ms: self.sum_total_ms / denom,
+            last_track_count: self.last_track_count,
+            new_persons: self.new_persons,
+            reidentified_persons: self.reidentified_persons,
+            api_submitted: self.gen_manager.total_submitted(),
+            api_succeeded: self.gen_manager.total_succeeded(),
+            cache_hits: self.gen_manager.total_cache_hits(),
+            total_diff_cells: self.total_diff_cells,
+            gpu_diff_bytes_ratio,
+        }
+    }
 }
 
 #[tokio::main]
@@ -420,25 +485,65 @@ async fn main() -> std::process::ExitCode {
 
     let prompt = build_tachie_prompt(&cfg.generation);
     let keys = RedisKeys::new(&cfg.redis.key_prefix);
+    let is_degraded = store.is_degraded();
 
-    match run_pipeline_with_generation(
+    let mut pipeline = LivePipeline::new(
         &cfg,
-        PipelineComponents {
-            source: source.as_mut(),
-            detector: detector.as_mut(),
-            extractor: extractor.as_mut(),
-            store: &mut store,
-            tachie_client: client,
-        },
-        cli.frames,
-        true,
-    )
-    .await
-    {
-        Ok(stats) => {
+        source.as_mut(),
+        detector.as_mut(),
+        extractor.as_mut(),
+        &mut store,
+        client,
+    );
+
+    let run_result: Result<()> = match cli.display {
+        DisplayMode::Wgpu => {
+            let max_frames = cli.frames;
+            run_wgpu_window(
+                cfg.render.grid_width,
+                cfg.render.grid_height,
+                cli.fullscreen,
+                || {
+                    if max_frames > 0 && pipeline.frame_index >= max_frames {
+                        return Ok(None);
+                    }
+                    let diffs = pipeline.step()?;
+                    Ok(Some(diffs))
+                },
+            )
+        }
+        DisplayMode::Terminal | DisplayMode::Headless => {
+            let max_frames = if cli.frames == 0 { 30 } else { cli.frames };
+            let mut outcome = Ok(());
+            for _ in 0..max_frames {
+                if let Err(err) = pipeline.step() {
+                    outcome = Err(err);
+                    break;
+                }
+                if cli.display == DisplayMode::Terminal
+                    && let Err(err) = present_terminal_frame(pipeline.diff_tracker.current())
+                {
+                    outcome = Err(err);
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            pipeline.flush_completed_generations();
+            outcome
+        }
+    };
+
+    match run_result {
+        Ok(()) => {
+            let stats = pipeline.stats();
             println!(
-                "asciikai v{} (Phase 3 vision + ReID + Redis + Nano Banana 3)",
+                "asciikai v{} (Phase 4 Live-ASCII + winit/wgpu display)",
                 env!("CARGO_PKG_VERSION")
+            );
+            println!(
+                "  display        : {:?} (fullscreen={})",
+                cli.display, cli.fullscreen
             );
             println!("  model          : {}", cfg.generation.model);
             println!(
@@ -447,9 +552,8 @@ async fn main() -> std::process::ExitCode {
             );
             println!("  prompt         : {prompt}");
             println!(
-                "  redis          : {} (degraded_fallback={})",
+                "  redis          : {} (degraded_fallback={is_degraded})",
                 keys.active_index_key(),
-                store.is_degraded()
             );
             println!("  frames         : {}", stats.frames_processed);
             println!(
@@ -467,8 +571,13 @@ async fn main() -> std::process::ExitCode {
             println!("  avg_detect_ms  : {:.3} ms", stats.avg_detect_ms);
             println!("  avg_track_ms   : {:.3} ms", stats.avg_track_ms);
             println!("  avg_reid_ms    : {:.3} ms", stats.avg_reid_ms);
+            println!("  avg_render_ms  : {:.3} ms", stats.avg_render_ms);
             println!("  avg_total_ms   : {:.3} ms", stats.avg_total_ms);
-            println!("  total_diffs    : {} cells", stats.total_diff_cells);
+            println!(
+                "  diff_upload    : {} cells (avg {:.1}% of full GPU buffer)",
+                stats.total_diff_cells,
+                stats.gpu_diff_bytes_ratio * 100.0
+            );
             std::process::ExitCode::SUCCESS
         }
         Err(err) => {
@@ -481,6 +590,7 @@ async fn main() -> std::process::ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use asciikai_core::AsciiCell;
     use asciikai_vision::SyntheticActor;
 
     #[test]
@@ -501,19 +611,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn phase3_generates_only_once_and_reuses_cache_on_reappearance() {
+    async fn phase4_pipeline_preserves_title_masks_and_reduces_gpu_diff_bandwidth() {
         let mut cfg = AppConfig::default();
         cfg.reid.min_stable_frames = 3;
         cfg.reid.min_face_px = 16;
         cfg.tracking.max_lost_frames = 3;
 
-        // 人物 A: 0..10 で初出現 → 10..20 で退出 → 20..35 で再出現
         let actors = vec![
             SyntheticActor {
                 start_x: 0.25,
-                start_y: 0.15,
-                width: 0.26,
-                height: 0.68,
+                start_y: 0.02, // タイトルマスク領域に重なる配置
+                width: 0.28,
+                height: 0.80,
                 vx: 0.002,
                 color: [220, 80, 90],
                 appear_frame: 0,
@@ -521,9 +630,9 @@ mod tests {
             },
             SyntheticActor {
                 start_x: 0.27,
-                start_y: 0.15,
-                width: 0.26,
-                height: 0.68,
+                start_y: 0.02,
+                width: 0.28,
+                height: 0.80,
                 vx: 0.002,
                 color: [220, 80, 90],
                 appear_frame: 20,
@@ -540,26 +649,38 @@ mod tests {
             Duration::ZERO,
         ));
 
-        let stats = run_pipeline_with_generation(
+        let mut pipeline = LivePipeline::new(
             &cfg,
-            PipelineComponents {
-                source: &mut src,
-                detector: &mut detector,
-                extractor: &mut extractor,
-                store: &mut store,
-                tachie_client: client,
-            },
-            35,
-            true,
-        )
-        .await
-        .unwrap();
+            &mut src,
+            &mut detector,
+            &mut extractor,
+            &mut store,
+            client,
+        );
 
+        for _ in 0..35 {
+            let _ = pipeline.step().unwrap();
+            // 毎フレーム、タイトル矩形マスク領域に ASCII 文字が一切侵入しないことを検証
+            let grid = pipeline.diff_tracker.current();
+            for mask in &cfg.render.title_masks {
+                for row in mask.y..(mask.y + mask.height) {
+                    for col in mask.x..(mask.x + mask.width) {
+                        assert_eq!(grid.get(col, row), Some(AsciiCell::BLANK));
+                    }
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        pipeline.flush_completed_generations();
+
+        let stats = pipeline.stats();
         assert_eq!(stats.new_persons, 1);
         assert_eq!(stats.reidentified_persons, 1);
-        // 新規出現時の 1 回だけ生成され、再出現時はキャッシュ再利用（API 呼び出し増加なし）
         assert_eq!(stats.api_submitted, 1);
         assert_eq!(stats.api_succeeded, 1);
-        assert!(stats.cache_hits >= 1);
+        // 差分更新によりフル転送比を大幅に削減できていること
+        assert!(stats.gpu_diff_bytes_ratio < 0.25);
+        assert!(stats.avg_render_ms < 5.0);
     }
 }
